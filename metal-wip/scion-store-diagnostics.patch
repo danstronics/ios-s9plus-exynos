@@ -1,0 +1,121 @@
+diff --git a/userland/src/net_test.m b/userland/src/net_test.m
+index 8853ded..e881553 100644
+--- a/userland/src/net_test.m
++++ b/userland/src/net_test.m
+@@ -48,6 +48,7 @@
+ #include <SystemConfiguration/SCNetworkReachability.h>
+ #include <arpa/inet.h>
+ #include <errno.h>
++#include <signal.h>
+ #include <ifaddrs.h>
+ #include <mach/mach.h>
+ #include <sys/sysctl.h>
+@@ -306,13 +307,14 @@ tcp(const char *host, const char *port)
+ 
+ /* ---- fetch, reach ---------------------------------------------------------------------------------- */
+ 
+-static void
++static bool
+ fetch(const char *address)
+ {
+ 	NSURL *url = [NSURL URLWithString:@(address)];
+ 	NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+ 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+ 	double start = seconds();
++	__block bool success = false;
+ 
+ 	configuration.timeoutIntervalForRequest = 60;
+ 	[[[NSURLSession sessionWithConfiguration:configuration] dataTaskWithURL:url
+@@ -321,6 +323,8 @@ fetch(const char *address)
+ 			printf("net_test: fetch %s: FAILED after %.2f s: %s (%s %ld)\n", address, seconds() - start,
+ 			    error.localizedDescription.UTF8String, error.domain.UTF8String, (long)error.code);
+ 		} else {
++			success = [response isKindOfClass:NSHTTPURLResponse.class] &&
++			    ((NSHTTPURLResponse *)response).statusCode == 200;
+ 			NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+ 			NSRange title = [text rangeOfString:@"<title>"], close = [text rangeOfString:@"</title>"];
+ 
+@@ -348,7 +352,58 @@ fetch(const char *address)
+ 	}] resume];
+ 	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC)) != 0) {
+ 		printf("net_test: fetch %s: no answer and no error in 90 s\n", address);
++		return false;
++	}
++	return success;
++}
++
++int proc_listpids(unsigned type, unsigned typeinfo, void *buffer, int buffersize);
++int proc_pidpath(int pid, void *buffer, unsigned buffersize);
++
++static void
++restart_store(void)
++{
++	static const char *const paths[] = {
++		"/Applications/AppStore.app/AppStore",
++		"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
++		"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
++		"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
++	};
++	pid_t pids[2048];
++	char path[4096];
++	pid_t signaled[sizeof(paths) / sizeof(paths[0])] = {0};
++	int bytes = proc_listpids(1, 0, pids, sizeof(pids));
++	unsigned matches = 0;
++	for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
++		if (pids[i] <= 1 || proc_pidpath(pids[i], path, sizeof(path)) <= 0)
++			continue;
++		for (unsigned j = 0; j < sizeof(paths) / sizeof(paths[0]); j++) {
++			if (strcmp(path, paths[j]) != 0)
++				continue;
++			matches++;
++			int error = kill(pids[i], SIGTERM) == 0 ? 0 : errno;
++			if (error == 0)
++				signaled[j] = pids[i];
++			printf("net_test: Store SIGTERM %s pid %d: %s\n",
++			    path, pids[i], error ? strerror(error) : "sent");
++		}
++	}
++	for (unsigned j = 0; j < sizeof(paths) / sizeof(paths[0]); j++) {
++		if (!signaled[j])
++			continue;
++		double deadline = seconds() + 2;
++		bool still_running;
++		do {
++			still_running = proc_pidpath(signaled[j], path, sizeof(path)) > 0 &&
++			    strcmp(path, paths[j]) == 0;
++			if (!still_running)
++				break;
++			usleep(100000);
++		} while (seconds() < deadline);
++		printf("net_test: Store original pid %d %s: %s\n", signaled[j],
++		    still_running ? "still present" : "gone", paths[j]);
+ 	}
++	printf("net_test: Store restart matched %u processes (proc_listpids returned %d)\n", matches, bytes);
+ }
+ 
+ static void
+@@ -576,6 +631,24 @@ main(int argc, char **argv)
+ 				i += 2;
+ 			} else if (strcmp(step, "fetch") == 0 && i + 1 < argc) {
+ 				fetch(argv[++i]);
++			} else if (strcmp(step, "store-restart-after-https") == 0) {
++				if (!fetch("https://bag.itunes.apple.com/bag.xml") ||
++				    !fetch("https://init.itunes.apple.com/bag.xml?ix=6&os=16"))
++					return 1;
++				restart_store();
++			} else if (strcmp(step, "store-profile-check") == 0) {
++				bool accounts = fetch("https://bag.itunes.apple.com/bag.xml?"
++				    "deviceClass=iPhone&format=json&os=iOS&osVersion=16.5&"
++				    "product=com.apple.amsaccountsd&productVersion=1.0&"
++				    "profile=Accounts&profileVersion=1&storefront=143450-2,29");
++				bool carrier = fetch("https://bag.itunes.apple.com/bag.xml?"
++				    "deviceClass=iPhone&format=json&os=iOS&osVersion=16.5&"
++				    "product=com.apple.amsaccountsd&productVersion=1.0&"
++				    "profile=AMSCarrierOfferRegistrationTask&profileVersion=1&storefront=143450-2,29");
++				printf("net_test: Store profile check Accounts=%s Carrier=%s\n",
++				    accounts ? "200" : "failed", carrier ? "200" : "failed");
++				if (!accounts || !carrier)
++					return 1;
+ 			} else if (strcmp(step, "reach") == 0 && i + 1 < argc) {
+ 				reach(argv[++i]);
+ 			} else if (strcmp(step, "wait") == 0 && i + 1 < argc) {

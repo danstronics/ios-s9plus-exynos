@@ -2,6 +2,8 @@
 
 Samsung **SM-G965F / star2lte / Exynos 9810 / Mali-G72**, using the Scion fork of HakiOS and an iOS 16.5 userspace supplied by the user.
 
+The [iOS 16.5 development checkpoint](IOS-16.5-DEVELOPMENT.md) covers the newer S9+ Metal, shader cache, Wi-Fi and App Store tests and links to the source patches.
+
 ## Highlights of this S9+ build
 
 Device-specific features and improvements over this port's earlier S9+ bring-up builds:
@@ -56,3 +58,4 @@ See [`TESTING.md`](TESTING.md) for the publication checks and their limits. Hist
 This work builds on **HakiOS, Scion, Apple XNU, Mesa/Panfrost, Project Silicium, UniXNU/AdrenoMetal and metal2vulkan**. See [`SOURCES.md`](SOURCES.md), [`NOTICE`](NOTICE), and the original notices retained under [`core/`](core/). This is an independent integration, not an upstream release or an Apple product.
 
 `core/` is the source snapshot associated with the installed kernel revision. Local GLES support changes and all new Metal/Vulkan experiments are identified separately, with their verification limits. The repository starts from a clean publication snapshot rather than importing the development workspace or its private history.
+
