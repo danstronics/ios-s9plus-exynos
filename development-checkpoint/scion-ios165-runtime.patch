@@ -1,0 +1,2279 @@
+diff --git a/drivers/core/hakios.dwc3.c b/drivers/core/hakios.dwc3.c
+index cc29274..9634a89 100644
+--- a/drivers/core/hakios.dwc3.c
++++ b/drivers/core/hakios.dwc3.c
+@@ -125,6 +125,7 @@
+ #include <sys/hakios.input.h>
+ 
+ #include "hakios.usb_acm.h"
++#include "hakios.usb_snapshot.h"
+ #include "hakios.usb_glue.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -163,6 +164,8 @@ extern void thread_deallocate(thread_t thread);
+ extern struct vc_info vinfo;            /* the boot framebuffer: the panel's memory, as the display driver draws on it */
+ /* the presenter's buffer scanned out now (MiniIOMobileFramebuffer.cpp): 2 fb_dpp, 1 fb_flip, 0 the boot framebuffer */
+ extern int hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes, unsigned *index);
++extern int hakios_fb_snapshot_rgb(uint8_t *rgb, size_t capacity, uint32_t step,
++    uint32_t width, uint32_t height, unsigned *index, uint64_t *costUs);
+ void hakios_usb_gadget_quiesce(void);
+ 
+ SYSCTL_DECL(_kern_hakios);
+@@ -342,9 +345,12 @@ static struct {
+ 	uint32_t n, w, h, x, y, rowbytes, sent;
+ 	uintptr_t base;
+ 	bool rgb;                       /* base is w x h RGB888 as it goes out (a camshot), not the panel's BGRA */
++	bool snapshot;                  /* RGB copied under the presenter's lock before USB transmission */
+ 	uint64_t start;
+ } shot;
+ static uint64_t n_shots;
++static uint8_t *shot_pixels;
++static size_t shot_pixels_capacity;
+ 
+ SYSCTL_NODE(_kern_hakios, OID_AUTO, usb, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the USB gadget link (drivers/core/hakios.dwc3.c, usb_gadget=N)");
+ SYSCTL_STRING(_kern_hakios_usb, OID_AUTO, state, CTLFLAG_RD | CTLFLAG_LOCKED, usb_state, 0, "off, phy, core, waiting, default, address, configured");
+@@ -819,7 +825,7 @@ shot_fill(void)
+ 		uint64_t ns;
+ 
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - shot.start, &ns);
+-		con("usb: %s %llu sent: %ux%u, %u bytes of pixels in %llu ms\n", shot.rgb ? "camshot" : "shot", n_shots, shot.w,
++		con("usb: %s %llu sent: %ux%u, %u bytes of pixels in %llu ms\n", shot.rgb && !shot.snapshot ? "camshot" : "shot", n_shots, shot.w,
+ 		    shot.h, shot.sent, ns / NSEC_PER_MSEC);
+ 	}
+ 	return 4;
+@@ -862,13 +868,38 @@ shot_begin(const char *arg)
+ 		con("usb: shot failed: one is on its way already\n");
+ 		return;
+ 	}
+-	shot.rgb = false;
++	size_t bytes = hakios_snapshot_bytes(width, height, n);
++	uint64_t costUs = 0;
++	if (bytes == 0 || bytes > 32u * 1024u * 1024u) {
++		con("usb: shot failed: snapshot dimensions exceed bound\n");
++		os_atomic_store(&shot.phase, SHOT_OFF, release);
++		return;
++	}
++	if (bytes > shot_pixels_capacity) {
++		uint8_t *replacement = kalloc_data(bytes, Z_WAITOK);
++		if (replacement == NULL) {
++			con("usb: shot failed: no memory for snapshot\n");
++			os_atomic_store(&shot.phase, SHOT_OFF, release);
++			return;
++		}
++		if (shot_pixels != NULL) kfree_data(shot_pixels, shot_pixels_capacity);
++		shot_pixels = replacement;
++		shot_pixels_capacity = bytes;
++	}
++	if (hakios_fb_snapshot_rgb(shot_pixels, shot_pixels_capacity, n, width, height, &index, &costUs) != 0) {
++		con("usb: shot failed: coherent presenter snapshot unavailable\n");
++		os_atomic_store(&shot.phase, SHOT_OFF, release);
++		return;
++	}
++	shot.rgb = true;
++	shot.snapshot = true;
+ 	shot.n = n;
+ 	shot.w = width / n;
+ 	shot.h = height / n;
+ 	shot.rowbytes = rowbytes;
+-	shot.base = base;
++	shot.base = (uintptr_t)shot_pixels;
+ 	shot.sent = 0;
++	con("usb: shot snapshot: frozen=1 lock_us=%llu bytes=%lu\n", costUs, (unsigned long)bytes);
+ 	if (scanned != 0) {
+ 		con("usb: shot: %s buffer %u (%ux%u, %u bytes a row), every %uth pixel: %ux%u RGB, %u bytes, after this line\n",
+ 		    scanned == 2 ? "fb_dpp: VGF0's" : "fb_flip: the shown", index, width, height, rowbytes, n, shot.w, shot.h,
+@@ -898,6 +929,7 @@ hakios_usb_picture(uintptr_t rgb, uint32_t width, uint32_t height, const char *w
+ 		return -1;
+ 	}
+ 	shot.rgb = true;
++	shot.snapshot = false;
+ 	shot.n = 1;
+ 	shot.w = width;
+ 	shot.h = height;
+diff --git a/drivers/gpu/hakios.mali.cpp b/drivers/gpu/hakios.mali.cpp
+index b6b55a2..d457569 100644
+--- a/drivers/gpu/hakios.mali.cpp
++++ b/drivers/gpu/hakios.mali.cpp
+@@ -50,6 +50,7 @@
+ #include "MiniIOSurface.h"
+ #include "hakios.mali_cpu_cache.h"
+ #include "hakios.mali_fast.h"
++#include "hakios.mali_host_sync.h"
+ #include <pexpert/pexpert.h>
+ 
+ extern "C" void hakios_keep(const char * format, ...) __printflike(1, 2);
+@@ -721,6 +722,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		struct mali_surface surface;
+ 		struct mali_wait waitseq;
+ 		struct mali_surface_seq sseq;
++		struct hakios_mali_host_sync hostSync;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct mali_buffer * b;
+@@ -732,6 +734,10 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	if (!hakios_mali_ready()) {
+ 		return kIOReturnNotReady;
+ 	}
++	if (selector == HAKIOS_MALI_HOST_SYNC_SELECTOR &&
++	    (size != sizeof(r.hostSync) || current_task() != fTask)) {
++		return kIOReturnBadArgument;
++	}
+ 	bzero(&r, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
+ 
+@@ -771,6 +777,28 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
+ 	}
+ 	switch (selector) {
++	case HAKIOS_MALI_HOST_SYNC_SELECTOR: {
++		/* No user pointer is accepted: buffer() resolves only this client's BOs.
++		 * The kernel alias covers the cached IOSurface pages and reaches PoC in
++		 * one call, rather than one EL0 cache-op trap per cache line. Explicit
++		 * requests remain real even when legacy mali_flush=0 diagnostics are on. */
++		if (hakios_mali_host_sync_query(&r.hostSync)) break;
++		b = buffer(r.hostSync.handle);
++		if (!b || !b->surface || !b->surface->kpixels) {
++			ret = b ? kIOReturnUnsupported : kIOReturnNotFound;
++			break;
++		}
++		MiniIOSurface *surface = b->surface;
++		if (!hakios_mali_host_sync_range(&r.hostSync, surface->info.allocSize)) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		if (r.hostSync.length && !surface->scanPhys) {
++			FlushPoC_DcacheRegion((vm_offset_t)surface->kpixels + r.hostSync.offset,
++			    (size_t)r.hostSync.length);
++		}
++		break;
++	}
+ 	case kPanfrostGetParam:
+ 		if (!hakios_mali_parameter(r.param.param, &r.param.value)) {
+ 			ret = kIOReturnBadArgument;
+diff --git a/drivers/gpu/hakios.s6e3ha8.c b/drivers/gpu/hakios.s6e3ha8.c
+index fc85064..9e601d3 100644
+--- a/drivers/gpu/hakios.s6e3ha8.c
++++ b/drivers/gpu/hakios.s6e3ha8.c
+@@ -81,7 +81,14 @@
+  *   FC A5 A5, F0 A5 A5, 9F 5A 5A    the keys closed
+  *
+  * Boot-args:
+- *   panel=1             the driver: without it nothing here runs
++ *   panel=1             the S9 driver: without it nothing here runs
++ *   panel=2             S9+ star2lte only: AOR dimming, boot gamma/calibration retained.
++ *                       The star2 256-step table spans 0x0B72..0x000C. The key,
++ *                       B1 and F7 packets are the same as Samsung's star2 set-bl
++ *                       sequence. This mode never reads MTP or sends S9 gamma.
++ *                       Reference: s6e3ha8_star2_a3_s0_panel.h in the same kernel
++ *                       repository, lineage-24.0. Intermediate AOR is interpolated,
++ *                       so this is dimming of S-Boot's brightness, not calibrated nits.
+  *   panel_brightness=N  a brightness of 0-255 set once at start
+  *   panel_gamma=2       gamma and AOR sent (the default)
+  *   panel_gamma=1       the panel read and its gamma worked out and logged; the AOR alone sent
+@@ -171,6 +178,7 @@ say(const char *format, ...)
+ #define REG_MTP         0xC8
+ #define REG_GAMMA       0xCA
+ #define REG_AOR         0xB1
++static bool star2_aor_only;
+ 
+ #define AOR_BRIGHTEST   0x000C
+ #define AOR_DIMMEST     0x0B76
+@@ -489,7 +497,7 @@ panel_set(int level)
+ 		uint32_t lit = (uint32_t)(level * level);
+ 
+ 		/* (the dimmest is Samsung's level 0 of this panel's table once its ID is known: 0x0B72 on S1) */
+-		uint32_t dimmest = gamma_panel != NULL ? gamma_panel->aor[0] : AOR_DIMMEST;
++		uint32_t dimmest = star2_aor_only ? 0x0B72 : gamma_panel != NULL ? gamma_panel->aor[0] : AOR_DIMMEST;
+ 
+ 		aor = dimmest - (dimmest - AOR_BRIGHTEST) * lit / (255 * 255);
+ 	}
+@@ -595,10 +603,18 @@ void
+ hakios_s6e3ha8_init(void)
+ {
+ 	uint32_t enabled = 0, level = 0, mode = 2;
++	char platform[32] = { 0 };
+ 
+ 	if (!PE_parse_boot_argn("panel", &enabled, sizeof(enabled)) || enabled == 0) {
+ 		return;
+ 	}
++	(void)PE_parse_boot_argn("loader_platform", platform, sizeof(platform));
++	bool is_star2 = strcmp(platform, "star2lte") == 0;
++	if ((is_star2 && enabled != 2) || (enabled == 2 && !is_star2)) {
++		say("s6e3ha8: panel mode %u refused for platform %s (star2lte requires panel=2)\n", enabled, platform);
++		return;
++	}
++	star2_aor_only = is_star2;
+ 	panel_lock = lck_mtx_alloc_init(lck_grp_alloc_init("s6e3ha8", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
+ 	dsim = ml_io_map(DSIM_PA, 0x1000);
+ 	if (dsim == 0) {
+@@ -606,6 +622,10 @@ hakios_s6e3ha8_init(void)
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("panel_gamma", &mode, sizeof(mode));
++	if (star2_aor_only) {
++		mode = 0;
++		say("s6e3ha8: star2lte AOR-only dimming; boot gamma retained, no MTP or S9 gamma writes\n");
++	}
+ 	say("s6e3ha8: DSIM0: FIFOCTRL %x, INTSRC %x; panel_gamma=%u; kern.hakios.brightness sets the panel's brightness\n",
+ 	    rd(DSIM_FIFOCTRL), rd(DSIM_INTSRC), mode);
+ 	if (mode >= 1) {
+diff --git a/drivers/map b/drivers/map
+index 3762337..da3fb7b 100644
+--- a/drivers/map
++++ b/drivers/map
+@@ -38,6 +38,7 @@ gpu      bsd/dev/hakios.mali_va.h
+ gpu      iokit/Kernel/hakios.mali.cpp
+ gpu      iokit/Kernel/hakios.mali_cpu_cache.h
+ gpu      iokit/Kernel/hakios.mali_fast.h
++gpu      iokit/Kernel/hakios.mali_host_sync.h
+ 
+ camera   bsd/dev/hakios.camera.c
+ camera   bsd/dev/hakios.torch.c
+@@ -122,3 +123,5 @@ camera  bsd/dev/hakios.sccam_torch.c
+ power   bsd/dev/hakios.scfb_battery.c
+ gpu     bsd/sys/hakios.viewport.h
+ input   bsd/sys/hakios.touch_queue.h
++core    bsd/dev/hakios.usb_snapshot.h
++core    iokit/Kernel/hakios.usb_snapshot.h
+diff --git a/drivers/power/hakios.exynos_cpufreq.c b/drivers/power/hakios.exynos_cpufreq.c
+index 5b74b44..11be753 100644
+--- a/drivers/power/hakios.exynos_cpufreq.c
++++ b/drivers/power/hakios.exynos_cpufreq.c
+@@ -208,6 +208,14 @@ static uint32_t touch_count, frame_count;       /* this second's, for the summar
+ static uint32_t boost_raises;                   /* this second's: times a boost raised a cluster's rate */
+ static bool gov_running;
+ static int boost_event;
++/* Scion's newer gov_wake idea, isolated from its policy/SoC migration: stamp
++ * the existing Mali frame-floor request when a new touch burst starts. Both
++ * physical and USB-injected input already call this common touch hook.
++ * No DVFS table or thermal ceiling changes; opt-in until hardware compared.
++ */
++static uint32_t gov_wake;
++static uint64_t gpu_wake_requests;
++extern void hakios_mali_frame(void);
+ 
+ static bool
+ boost_on(uint64_t last, uint64_t span, uint64_t now)
+@@ -228,6 +236,10 @@ hakios_exynos_cpufreq_touch(void)
+ 	before = __atomic_exchange_n(&touch_last, now, __ATOMIC_RELEASE);
+ 	__atomic_fetch_add(&touch_count, 1, __ATOMIC_RELAXED);
+ 	if (!boost_on(before, boost_span, now)) {
++		if (gov_wake) {
++			hakios_mali_frame();
++			__atomic_fetch_add(&gpu_wake_requests, 1, __ATOMIC_RELAXED);
++		}
+ 		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+ 	}
+ }
+@@ -254,6 +266,8 @@ hakios_exynos_cpufreq_frame(void)
+  * no frame boost), for trying one rate against another in one run: the USB console's "sysctl kern.hakios.gov_frame_big=N".
+  */
+ SYSCTL_DECL(_kern_hakios);
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, gpu_wake_requests, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
++    &gpu_wake_requests, "Mali frame-floor requests at touch-burst start (gov_wake=1; not measured clock changes)");
+ static int
+ frame_big_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+@@ -748,6 +762,11 @@ hakios_exynos_cpufreq_gov_start(void)
+ 	if (PE_parse_boot_argn("gov_frame_ms", &value, sizeof(value)) && value >= 20 && value <= 1000) {
+ 		frame_ms = value;
+ 	}
++	value = 0;
++	if (PE_parse_boot_argn("gov_wake", &value, sizeof(value)) && value <= 1) {
++		gov_wake = value;
++	}
++	say("cpufreq_gov: GPU frame-floor request at touch-burst start %s (gov_wake=%u)\n", gov_wake ? "on" : "off", gov_wake);
+ 	if (PE_parse_boot_argn("gov_target", &value, sizeof(value)) && value >= 30 && value <= 95) {
+ 		target_load = value;
+ 	}
+diff --git a/tools/metal/bridge/NativeMetalObjects.h b/tools/metal/bridge/NativeMetalObjects.h
+index 3465ea7..3357298 100644
+--- a/tools/metal/bridge/NativeMetalObjects.h
++++ b/tools/metal/bridge/NativeMetalObjects.h
+@@ -82,6 +82,15 @@ NmbBuffer *nmb_buffer_new_no_copy(NmbDevice *, void *pointer, uint64_t length, u
+ NmbBuffer *nmb_buffer_new_no_copy_releasing(NmbDevice *, void *pointer, uint64_t length, uint64_t options,
+                                             void (*release)(void *context, void *pointer, uint64_t length), void *context);
+ void nmb_buffer_release(NmbBuffer *);
++/* Scion native interop: original IOSurface pages as Private Vulkan storage.
++ * Explicit synchronization is required before GPU use and after completion.
++ * Success retains release(context, NULL, length) through every GPU page hold;
++ * failure leaves the caller's context untouched. token is zero on failure. */
++bool nmb_native_surface_supported(void);
++NmbBuffer *nmb_buffer_new_native_surface(NmbDevice *, uint32_t surface, uint64_t length,
++    void (*release)(void *context, void *pointer, uint64_t length), void *context, uint64_t *token);
++int nmb_native_surface_sync(uint64_t token, uint64_t offset, uint64_t length);
++void nmb_native_surface_counts(uint64_t out[2]);
+ void *nmb_buffer_contents(const NmbBuffer *);
+ uint64_t nmb_buffer_length(const NmbBuffer *);
+ uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
+@@ -134,6 +143,12 @@ NmbFunction *nmb_function_new_zero_constants(NmbLibrary *, const char *name);
+ void nmb_function_release(NmbFunction *);
+ /* Metal's MTLFunctionType (1 vertex, 2 fragment, 3 kernel, ...). */
+ uint64_t nmb_function_type(const NmbFunction *);
++uint64_t nmb_function_patch_type(const NmbFunction *);
++int64_t nmb_function_patch_control_point_count(const NmbFunction *);
++int32_t nmb_function_attributes(const NmbFunction *, bool stage,
++    void (*callback)(void *, const char *, uint64_t index, uint64_t type, uint32_t flags), void *context);
++bool nmb_function_constants(const NmbFunction *,
++    void (*callback)(void *, const char *, uint64_t index, uint64_t type, bool required), void *context);
+ 
+ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *);
+ void nmb_compute_pipeline_release(NmbComputePipeline *);
+@@ -256,6 +271,8 @@ bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t p
+ 
+ bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);
+ bool nmb_render_set_depth_stencil(NmbEncoder *, NmbDepthStencil *);
++/* aspect: 0 color (index used), 1 depth, 2 stencil; checked runtime action. */
++bool nmb_render_set_store_action(NmbEncoder *, uint32_t aspect, uint64_t action, uint32_t index);
+ bool nmb_render_set_viewport(NmbEncoder *, const double viewport[6]);
+ bool nmb_render_set_scissor(NmbEncoder *, const uint64_t rect[4]);
+ bool nmb_render_set_raster(NmbEncoder *, uint64_t cull_mode, uint64_t winding, uint64_t fill_mode);
+diff --git a/tools/metal/bridge/NativeMetalObjects.rs b/tools/metal/bridge/NativeMetalObjects.rs
+index 4f2510b..ca38320 100644
+--- a/tools/metal/bridge/NativeMetalObjects.rs
++++ b/tools/metal/bridge/NativeMetalObjects.rs
+@@ -145,6 +145,10 @@ pub unsafe extern "C" fn nmb_function_constant_air(length: *mut usize) -> *const
+ 
+ pub struct NmbDevice(Device, std::sync::OnceLock<PrivateProperties>, std::sync::Mutex<()>);
+ 
++// Scion: original IOSurface pages, explicit cache maintenance and retained ownership.
++#[path = "NativeSurfaceImport.rs"]
++mod native_surface;
++
+ impl NmbDevice {
+     /// The runtime judges the private properties by the family rows once.
+     fn private(&self) -> &PrivateProperties {
+@@ -179,6 +183,9 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
+         let mut options = DeviceOptions::default();
+         // Scion: `loader` is a Vulkan driver (an ICD) by path; the runtime opens this library in its place (icd.rs).
+         options.loader = Some(crate::icd::select(loader)?);
++        if native_surface::available() {
++            options.device_extensions.push(c"VK_KHR_external_memory_fd".to_owned());
++        }
+         options.metal_level = Some(MetalLevel::NEWEST);
+         options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+         options.messages = Some(MessageSink::new(observe_message));
+@@ -199,6 +206,21 @@ static PIPELINE_MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync:
+ static OTHER_MESSAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];      // info, warning or worse
+ static LAST_WARNING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+ 
++// Default-off development telemetry; counts memory without retaining resources.
++fn note_allocation_stats(device: &Device) {
++    if option_env!("M2V_POOL_TELEMETRY") != Some("1") { return; }
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    let tick = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 5 + 1;
++    let prior = LAST.load(Relaxed);
++    if prior == tick || LAST.compare_exchange(prior, tick, Relaxed, Relaxed).is_err() { return; }
++    let c = device.work_counts();
++    eprintln!("NATIVE_METAL_ALLOC pools_made={} pools_evicted={} memory_bytes={} blocks={} empty_blocks={} dedicated_blocks={} stand_in_bytes={}",
++        c.command_pools_made,c.command_pools_evicted,c.device_memory_allocated,c.memory_blocks_live,
++        c.empty_memory_blocks_live,c.dedicated_memory_blocks_live,c.stand_in_bytes);
++}
++
+ fn millis_after(text: &str, marker: &str) -> Option<f64> {
+     let at = text.find(marker)? + marker.len();
+     let rest = &text[at..];
+@@ -277,7 +299,9 @@ pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64)
+         }
+         out[5] = OTHER_MESSAGES[0].load(Relaxed);
+         out[6] = OTHER_MESSAGES[1].load(Relaxed);
+-        let cache = get(device)?.0.shader_cache_statistics();
++        let device = get(device)?;
++        note_allocation_stats(&device.0);
++        let cache = device.0.shader_cache_statistics();
+         out[7] = cache.hits;
+         out[8] = cache.misses;
+         out[9] = cache.writes;
+@@ -1901,6 +1925,68 @@ fn render<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut RenderCommandEncoder,
+     }
+ }
+ 
++// Scion: late attachment actions requested by Unity. Delegate to the runtime's
++// checked implementation: an unsupported action is an error, never a no-op.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_store_action(encoder: *mut NmbEncoder, aspect: u32, action: u64, index: u32) -> bool {
++    guard(false, || {
++        let action = StoreAction::from_raw(action).map_err(e("late store action"))?;
++        let encoder = render(encoder)?;
++        match aspect {
++            0 => encoder.set_color_store_action(action, index),
++            1 => encoder.set_depth_store_action(action),
++            2 => encoder.set_stencil_store_action(action),
++            _ => return Err("invalid store-action attachment aspect".into()),
++        }.map_err(e("late store action"))?;
++        Ok(true)
++    })
++}
++
++// Scion: function reflection queried by Unity. Same checked getters as the
++// MIT NativeMetal frontend/bridge in Ken-u/MaliMetal, a2b767199ae8.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_function_patch_type(function: *const NmbFunction) -> u64 {
++    guard(0, || Ok(get(function)?.0.patch_type().map_err(e("patch type"))?.as_raw() as u64))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_function_patch_control_point_count(function: *const NmbFunction) -> i64 {
++    guard(-1, || Ok(get(function)?.0.patch_control_point_count().map_err(e("patch control point count"))?.map_or(-1, i64::from)))
++}
++
++// Scion: report real AIR reflection through synchronous, borrowing callbacks.
++// Return -1 on failure, 0 for Metal's nil, 1 for an attribute array.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_function_attributes(function: *const NmbFunction, stage: bool,
++    callback: Option<extern "C" fn(*mut c_void, *const c_char, u64, u64, u32)>, context: *mut c_void) -> i32 {
++    guard(-1, || {
++        let callback = callback.ok_or("null attribute callback")?;
++        let function = &get(function)?.0;
++        let values = if stage { function.stage_input_attributes() } else { function.vertex_attributes() }
++            .map_err(e("function attributes"))?;
++        let Some(values) = values else { return Ok(0); };
++        for value in values {
++            let name = std::ffi::CString::new(value.name()).map_err(e("attribute name"))?;
++            let flags = value.is_active() as u32 | ((value.is_patch_data() as u32) << 1) | ((value.is_patch_control_point_data() as u32) << 2);
++            callback(context, name.as_ptr(), value.attribute_index() as u64, value.attribute_type().as_raw() as u64, flags);
++        }
++        Ok(1)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_function_constants(function: *const NmbFunction,
++    callback: Option<extern "C" fn(*mut c_void, *const c_char, u64, u64, bool)>, context: *mut c_void) -> bool {
++    guard(false, || {
++        let callback = callback.ok_or("null constant callback")?;
++        for (key, value) in get(function)?.0.function_constants_dictionary().map_err(e("function constants"))? {
++            let name = std::ffi::CString::new(key).map_err(e("constant name"))?;
++            callback(context, name.as_ptr(), value.index() as u64, value.data_type().as_raw() as u64, value.is_required());
++        }
++        Ok(true)
++    })
++}
++
+ fn blit<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut BlitCommandEncoder, String> {
+     match get_mut(encoder)? {
+         NmbEncoder::Blit(b) => Ok(b),
+diff --git a/tools/metal/bridge/icd.rs b/tools/metal/bridge/icd.rs
+index 6a8d04d..6bd9b90 100644
+--- a/tools/metal/bridge/icd.rs
++++ b/tools/metal/bridge/icd.rs
+@@ -29,6 +29,15 @@ const INTERFACE_VERSION: u32 = 5;
+ 
+ /// The driver's entry, once a driver is selected; null before.
+ static ENTRY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
++static DRIVER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
++
++/// Optional native interop from the selected, permanently retained ICD image.
++pub fn selected_symbol(name: &CStr) -> *mut c_void {
++    let handle=DRIVER.load(Ordering::Acquire);
++    if handle.is_null() { return std::ptr::null_mut(); }
++    // SAFETY: retained image and a NUL-terminated symbol name.
++    unsafe { dlsym(handle,name.as_ptr()) }
++}
+ 
+ struct Selected {
+     path: CString,
+@@ -131,6 +140,7 @@ pub fn select(path: &CStr) -> Result<PathBuf, String> {
+         }
+         interface = version;
+     }
++    DRIVER.store(handle, Ordering::Release);
+     ENTRY.store(entry, Ordering::Release);
+     *selected = Some(Selected { path: path.to_owned(), entry_name, interface });
+     own_path()
+diff --git a/userland/src/display_native.c b/userland/src/display_native.c
+index ce0a531..d47a470 100644
+--- a/userland/src/display_native.c
++++ b/userland/src/display_native.c
+@@ -4,6 +4,7 @@
+  */
+ #include <CoreGraphics/CGGeometry.h>
+ #include <CoreGraphics/CGImage.h>
++#include <QuartzCore/CATransform3D.h>
+ #include <dispatch/dispatch.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+@@ -27,6 +28,8 @@ static Class (*original_status_provider)(id, SEL, id, id);
+ static Class flat_status_provider;
+ typedef struct { double top, leading, bottom, trailing; } NativeDirectionalInsets;
+ static NativeDirectionalInsets (*original_status_insets)(id, SEL);
++static void (*original_status_layout)(id, SEL);
++static unsigned status_vertical_logs;
+ static BOOL full_panel_profile;
+ static BOOL integral_point_grid;
+ static double canvas_height = 2960.0;
+@@ -177,12 +180,36 @@ native_status_insets(id self, SEL command)
+ 	NativeDirectionalInsets result = original_status_insets(self, command);
+ 	if (full_panel_profile) {
+ 		/* Keep carrier and battery clear of the S9+'s curved top corners. */
+-		result.leading = fmax(result.leading, 18.0);
+-		result.trailing = fmax(result.trailing, 18.0);
++		result.top = fmax(result.top, 3.0);
++		result.leading = fmax(result.leading, 21.0);
++		result.trailing = fmax(result.trailing, 21.0);
+ 	}
+ 	return result;
+ }
+ 
++static void
++native_status_layout(id self, SEL command)
++{
++	original_status_layout(self, command);
++	if (!full_panel_profile) return;
++	id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
++	SEL get = sel_registerName("sublayerTransform"), set = sel_registerName("setSublayerTransform:");
++	if (!layer || !class_getInstanceMethod(object_getClass(layer), get) ||
++	    !class_getInstanceMethod(object_getClass(layer), set)) return;
++	CATransform3D t = ((CATransform3D (*)(id, SEL))objc_msgSend)(layer, get);
++	/* Translate only the normal portrait content. Repeated layout is idempotent;
++	 * leave any nontrivial transform owned by UIKit untouched. View bounds,
++	 * safe areas and the application coordinate system are unchanged. */
++	if (t.m11 != 1 || t.m22 != 1 || t.m33 != 1 || t.m44 != 1 ||
++	    t.m12 != 0 || t.m13 != 0 || t.m14 != 0 || t.m21 != 0 ||
++	    t.m23 != 0 || t.m24 != 0 || t.m31 != 0 || t.m32 != 0 ||
++	    t.m34 != 0 || t.m41 != 0 || t.m43 != 0 || (t.m42 != 0 && t.m42 != 3)) return;
++	t.m42 = 3;
++	((void (*)(id, SEL, CATransform3D))objc_msgSend)(layer, set, t);
++	if (__atomic_fetch_add(&status_vertical_logs, 1, __ATOMIC_RELAXED) < 2)
++		say("fb_nativeui: %s: status bar content offset 3 points down\n", getprogname());
++}
++
+ static void native_uncaught_exception(id exception)
+ {
+ 	id name = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("name"));
+@@ -352,7 +379,15 @@ install_native_display(void)
+ 	if (full_panel_profile && insets && strcmp(method_getTypeEncoding(insets), "{NSDirectionalEdgeInsets=dddd}16@0:8") == 0) {
+ 		original_status_insets = (NativeDirectionalInsets (*)(id, SEL))method_getImplementation(insets);
+ 		method_setImplementation(insets, (IMP)native_status_insets);
+-		say("fb_nativeui: %s: status bar horizontal insets at least 18 points\n", getprogname());
++		say("fb_nativeui: %s: status bar insets at least 21 points horizontally, 3 at the top\n", getprogname());
++	}
++	Class status_view = objc_getClass("_UIStatusBar");
++	Method status_layout = status_view ? class_getInstanceMethod(status_view, sel_registerName("layoutSubviews")) : NULL;
++	if (full_panel_profile && status_layout && strcmp(method_getTypeEncoding(status_layout), "v16@0:8") == 0) {
++		original_status_layout = (void (*)(id, SEL))method_getImplementation(status_layout);
++		class_replaceMethod(status_view, sel_registerName("layoutSubviews"), (IMP)native_status_layout,
++		    method_getTypeEncoding(status_layout));
++		say("fb_nativeui: %s: status bar content translation hook installed\n", getprogname());
+ 	}
+ 	if (integral_point_grid) {
+ 		Class keyboard = objc_getClass("UIKeyboardImpl");
+diff --git a/userland/src/metalvk/NativeBridgeMetalFrontend.mm b/userland/src/metalvk/NativeBridgeMetalFrontend.mm
+index 3de52f2..7ba2d25 100644
+--- a/userland/src/metalvk/NativeBridgeMetalFrontend.mm
++++ b/userland/src/metalvk/NativeBridgeMetalFrontend.mm
+@@ -13,6 +13,7 @@
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurfaceRef.h>
+ #import <objc/runtime.h>
++#include <dispatch/dispatch.h>
+ #include <algorithm>
+ #include <atomic>
+ #include <mutex>
+@@ -30,6 +31,7 @@
+ #include <unistd.h>
+ #include "bridge/NativeMetalObjects.h"   // Scion: tools/metal/bridge/ (the build gives -I tools/metal)
+ #include "NativeBridgeMetalFrontend.h"
++#include "NativeHostAlias.h"
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+@@ -39,6 +41,16 @@ static uint64_t gRegistryID;
+ static NSString *gName;
+ static void (*gMissing)(const char *, const char *);
+ 
++// Scion: Metal's asynchronous compilation must not compile on its caller's
++// render/run-loop thread. One process-wide worker serializes compilation rather
++// than starting an unbounded number of simultaneous translation attempts.
++static void compileAsync(dispatch_block_t work) {
++ static dispatch_queue_t queue;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{queue=dispatch_queue_create("scion.metal.compiler",DISPATCH_QUEUE_SERIAL);});
++ dispatch_async(queue,^{@autoreleasepool {work();}});
++}
++
+ // What this device has been asked and refused, for the plugin's status line (native_bridge_metal_status): commits, render/compute pipelines made,
+ // refusals, and the last two refusals' texts. Counters only; nothing here changes a result.
+ static std::atomic<uint64_t> gCommits,gCommitFailures,gPipelines,gProblems,gCompleted;
+@@ -56,6 +68,7 @@ static Timed gTimeResourceWait;
+ static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
+ static Timed gTimeSurfaceFlush;
+ static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
++static std::atomic<uint64_t> gSurfaceUseLive,gSurfaceUseEnded;
+ struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
+ struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
+ static CommitRecord gCommitRing[32];
+@@ -342,8 +355,10 @@ static void waitForResource(id resource);
+ - (void)waitUntilComplete {waitForResource(self);}
+ @interface NBBuffer : NBObject
+ @property(nonatomic) NmbBuffer *handle;
++@property(nonatomic) uint64_t nativeSurfaceToken; // private GPU storage; CPU alias uses explicit range sync
+ @property(nonatomic) MTLResourceOptions options;
+ @property(nonatomic) void *wrapped;
++@property(nonatomic,strong) id copiedHostOwner;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
+ @property(nonatomic) NSUInteger heapOffset;
+ @end
+@@ -356,22 +371,66 @@ static void waitForResource(id resource);
+ @property(nonatomic,strong) id<MTLTexture> parent;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic) NSUInteger heapOffset;
++- (NBBuffer *)nativeBackingBuffer;
+ @end
+ // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
+ // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
+ // unmap or reuse pages the GPU still reads or writes.
+ static std::atomic<uint64_t> gNoCopyAll,gNoCopyMade,gNoCopyReleased,gSurfaceImportsMade,gSurfaceImportsReleased;
+-static void releaseBlock(void *context,void *pointer,uint64_t length) {
+- gNoCopyReleased++;
+- void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
++// Scion: the copy fallback must keep the original pages, rather than revisit an
++// address the caller can detach/reuse while asynchronous completion still runs.
++// vm_remap(copy=FALSE) creates another view of those pages, without copying RAM.
++@interface NBPinnedHost : NSObject
++@property(nonatomic) NBHostAlias alias;
++@property(nonatomic) void *original;
++@property(nonatomic) NSUInteger length;
++@property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);
++@property(nonatomic) IOSurfaceRef surface;
++@property(nonatomic) BOOL armed;
++@end
++@implementation NBPinnedHost
++- (void)dealloc {
++ NBHostAlias alias=_alias;NBHostAliasDestroy(&alias);
++ if(_armed && _deallocator){gNoCopyReleased++;_deallocator(_original,_length);}
++ if(_surface){if(_armed)gSurfaceImportsReleased++;CFRelease(_surface);}
++}
++@end
++static void releasePinnedHost(void *context,void *,uint64_t) {
++ NBPinnedHost *owner=(__bridge_transfer NBPinnedHost *)context;(void)owner;
++}
++static NmbBuffer *pinnedNoCopyBuffer(void *pointer,NSUInteger length,MTLResourceOptions options,
++                                    void (^deallocator)(void *,NSUInteger),IOSurfaceRef surface) {
++ NBPinnedHost *owner=[NBPinnedHost new];NBHostAlias alias={};
++ const kern_return_t status=NBHostAliasCreate(pointer,length,&alias);
++ if(status!=KERN_SUCCESS){NBLOG(@"native-metal: host page alias refused: %d",status);return nullptr;}
++ owner.alias=alias;owner.original=pointer;owner.length=length;owner.deallocator=deallocator;
++ if(surface)owner.surface=(IOSurfaceRef)CFRetain(surface);
++ void *context=(__bridge_retained void *)owner;
++ NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,alias.bytes,length,options,releasePinnedHost,context);
++ if(!handle){(void)CFBridgingRelease(context);return nullptr;}
++ owner.armed=YES;
++ return handle;
++}
++// Scion: retain the original pages until the runtime's last GPU page hold goes.
++// Native import uses Private Vulkan memory internally; it never claims coherent
++// CPU access. The Metal IOSurface descriptor and CPU mapping remain the caller's.
++static NmbBuffer *pinnedNativeSurface(IOSurfaceRef surface,void *pointer,NSUInteger length,uint64_t *token) {
++ NBPinnedHost *owner=[NBPinnedHost new];NBHostAlias alias={};
++ const kern_return_t status=NBHostAliasCreate(pointer,length,&alias);
++ if(status!=KERN_SUCCESS)return nullptr;
++ owner.alias=alias;owner.original=pointer;owner.length=length;owner.surface=(IOSurfaceRef)CFRetain(surface);
++ void *context=(__bridge_retained void *)owner;
++ NmbBuffer *handle=nmb_buffer_new_native_surface(gDevice,IOSurfaceGetID(surface),length,releasePinnedHost,context,token);
++ if(!handle){(void)CFBridgingRelease(context);return nullptr;}
++ owner.armed=YES;
++ return handle;
+ }
+-static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
+ @implementation NBBuffer
+ - (void)dealloc {
+  nmb_buffer_release(_handle);
+ }
+ - (NSUInteger)length {return nmb_buffer_length(_handle);}
+-- (void *)contents {return nmb_buffer_contents(_handle);}
++- (void *)contents {return _wrapped?:nmb_buffer_contents(_handle);}
+ - (uint64_t)gpuAddress {return nmb_buffer_gpu_address(_handle);}
+ - (MTLResourceOptions)resourceOptions {return _options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+@@ -403,9 +462,12 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+  if(buffer)return buffer;
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+- if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+- gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
++ uint64_t nativeToken=0;
++ NmbBuffer *handle=nmb_native_surface_supported()?pinnedNativeSurface(surface,base,bytes,&nativeToken):nullptr;
++ if(!handle)handle=pinnedNoCopyBuffer(base,bytes,MTLResourceStorageModeShared,nil,surface);
++ if(!handle){NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
++ gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.wrapped=base;
++ buffer.nativeSurfaceToken=nativeToken;
+  if(key) {
+   // Bound metadata without retaining old frames. Evicting an association is
+   // harmless: its owners still retain the actual import until their own end.
+@@ -424,6 +486,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+  return true;
+ }
+ @implementation NBTexture
++- (NBBuffer *)nativeBackingBuffer {return _buffer;}
+ - (void)dealloc {nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)_descriptor.format;}
+@@ -468,7 +531,12 @@ NB_RESOURCE_SPI
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+  const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
++ if(_buffer.nativeSurfaceToken && nmb_native_surface_sync(_buffer.nativeSurfaceToken,0,nmb_buffer_length(_buffer.handle))) {
++  NBLOG(@"native-metal: surface sync before replaceRegion failed");return;
++ }
+  if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
++ if(_buffer.nativeSurfaceToken && nmb_native_surface_sync(_buffer.nativeSurfaceToken,0,nmb_buffer_length(_buffer.handle)))
++  NBLOG(@"native-metal: surface sync after replaceRegion failed");
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
+  [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
+@@ -476,6 +544,9 @@ NB_RESOURCE_SPI
+ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+  const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
++ if(_buffer.nativeSurfaceToken && nmb_native_surface_sync(_buffer.nativeSurfaceToken,0,nmb_buffer_length(_buffer.handle))) {
++  NBLOG(@"native-metal: surface sync before getBytes failed");return;
++ }
+  if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
+ }
+ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {
+@@ -486,12 +557,23 @@ NB_RESOURCE_SPI
+ // owners keep the mapping live through this phase. Maintain each exact CPU
+ // range once; no address identity or decision is carried into another phase
+ // or command, and distinct/partially overlapping ranges retain their calls.
+-static void flushSurfaces(NSMutableSet *surfaces) {
+- if(!surfaces.count)return;
++static bool flushSurfaces(NSMutableSet *surfaces) {
++ if(!surfaces.count)return true;
+  std::vector<std::pair<uintptr_t,size_t>> ranges;
++ std::vector<std::pair<uint64_t,size_t>> native;
+  ranges.reserve(surfaces.count);
+- for(NBTexture *texture in surfaces)if(texture.surface)
+-  ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
++ for(NBTexture *texture in surfaces)if(texture.surface) {
++  if(texture.nativeBackingBuffer.nativeSurfaceToken)native.emplace_back(texture.nativeBackingBuffer.nativeSurfaceToken,nmb_buffer_length(texture.nativeBackingBuffer.handle));
++  else ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
++ }
++ std::sort(native.begin(),native.end());
++ const auto nativeLast=std::unique(native.begin(),native.end());
++ gSurfaceFlushDuplicates+=(uint64_t)(native.end()-nativeLast);
++ for(auto it=native.begin();it!=nativeLast;++it) {
++  const uint64_t began=nowUs();
++  if(nmb_native_surface_sync(it->first,0,it->second))return false;
++  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
++ }
+  std::sort(ranges.begin(),ranges.end());
+  const auto last=std::unique(ranges.begin(),ranges.end());
+  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+@@ -500,6 +582,7 @@ static void flushSurfaces(NSMutableSet *surfaces) {
+   sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
+   gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  }
++ return true;
+ }
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+@@ -539,6 +622,7 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
+ @property(nonatomic) NmbFunction *handle;
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLFunctionType functionType;
++@property(nonatomic,strong) MTLFunctionConstantValues *constantValues;
+ @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
+ @end
+ @implementation NBFunction
+@@ -560,27 +644,26 @@ static bool methodABI(id object,SEL selector,const char *encoding) {
+  Method method=class_getInstanceMethod(object_getClass(object),selector);
+  return method && !strcmp(method_getTypeEncoding(method),encoding);
+ }
+-// Bytes of a function constant of MTLDataType `type` (scalars and 2/4-wide vectors; 3-wide vectors are not qualified).
++// Packed bytes of a function constant, matching NativeMetalObjects.rs::constant_bytes.
++// SIMD three-vectors have padded storage in host structs, but the constant bridge
++// consumes only the three logical lanes (uchar3: 3 bytes, float3: 12 bytes).
+ static uint64_t constantBytes(uint64_t type) {
+- switch(type) {
+-  case 3:case 29:case 33:return 4;
+-  case 4:case 30:case 34:return 8;
+-  case 6:case 32:case 36:return 16;
+-  case 16:case 37:case 41:return 2;
+-  case 17:case 38:case 42:return 4;
+-  case 19:case 40:case 44:return 8;
+-  case 45:case 49:case 53:return 1;
+-  case 46:case 50:case 54:return 2;
+-  case 48:case 52:case 56:return 4;
+-  case 81:case 85:return 8;
+-  case 82:case 86:return 16;
+-  case 84:case 88:return 32;
+-  default:return 0;
++ const struct {uint64_t first,scalar;} families[]={{3,4},{16,2},{29,4},{33,4},{37,2},{41,2},{45,1},{49,1},{53,1},{81,8},{85,8},{121,2}};
++ for(unsigned i=0;i<sizeof families/sizeof families[0];i++) {
++  if(type>=families[i].first && type-families[i].first<4)
++   return (type-families[i].first+1)*families[i].scalar;
+  }
++ return 0;
+ }
+ static std::string quartzCoreCallers();
+ @implementation NBLibrary
+ - (void)dealloc {nmb_library_release(_handle);}
++// HakiOS iOS16 pipeline-library SPI: Apple's function cache cannot cache this
++// device's functions; compilation and errors are otherwise unchanged.
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values functionCache:(id)cache error:(NSError **)error {
++ (void)cache;
++ return values?[self newFunctionWithName:name constantValues:values error:error]:[self newFunctionWithName:name];
++}
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
+  if(!name || !values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
+   if(error)*error=nbError(@"unqualified function constant values");return nil;
+@@ -618,11 +701,15 @@ static std::string quartzCoreCallers();
+   if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",lastError()]);return nil;
+  }
+  NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+- function.constantsText=text;if(error)*error=nil;return (id<MTLFunction>)function;
++ function.constantsText=text;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;
+ }
+ - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+- NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
+- handler(function,error);
++ NSString *nameSnapshot=[name copy];
++ MTLFunctionConstantValues *constantsSnapshot=[values copy];
++ compileAsync(^{
++  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:nameSnapshot constantValues:constantsSnapshot error:&error];
++  if(handler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{handler(function,error);});
++ });
+ }
+ - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+ // The descriptor's name and constants; its specialized name only labels Metal's function and its options ask for compile-time work the
+@@ -656,6 +743,7 @@ static std::string quartzCoreCallers();
+  return (id<MTLFunction>)function;
+ }
+ @end
++#include "NativeCAVariants.mm"
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
+ @end
+@@ -751,6 +839,9 @@ static void notified(void *context,uint64_t value) {
+ @property(nonatomic) uint32_t commitIndex;
+ @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+ @property(nonatomic,strong) NSMutableSet *surfaces;
++// Like pdx203 AdrenoMetal patch 0016: retain and count the distinct surfaces
++// only while submitted work uses them, rather than while textures survive.
++@property(nonatomic,strong) NSArray *surfacesInUse;
+ // Runtime handles retain GPU storage, but only the Objective-C owner retains
+ // a no-copy deallocator, its memory owner and texture/heap ancestry.
+ @property(nonatomic,strong) NSMutableSet *resourceOwners;
+@@ -758,6 +849,8 @@ static void notified(void *context,uint64_t value) {
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(nonatomic) BOOL schedulingDelivered;
+ - (void)refuse:(NSString *)what;
++- (void)countSurfacesInUse;
++- (void)endSurfacesInUse;
+ @end
+ @interface NBEncoder : NBObject
+ @property(nonatomic) NmbEncoder *handle;
+@@ -1157,7 +1250,10 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
+ }
+ // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+ - (void)finish {
+- flushSurfaces(_surfaces);
++ if(!flushSurfaces(_surfaces)){[self refuse:@"native surface synchronization failed at completion"];self.failedLocally=YES;}
++ // Keep clients from recycling the original shared pages until GPU work and
++ // cache maintenance have both finished. Release before completion handlers.
++ [self endSurfacesInUse];
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
+@@ -1190,8 +1286,9 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
++ if(!self.encodeFailure)[self countSurfacesInUse];
++ if(!self.encodeFailure && !flushSurfaces(_surfaces))[self refuse:@"native surface synchronization failed before commit"];
+  if(!self.encodeFailure) {
+-  flushSurfaces(_surfaces);
+   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
+   void *context=(__bridge_retained void *)self;
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+@@ -1202,6 +1299,24 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
+  self.failedLocally=YES;gCommitFailures++;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
+ }
++- (void)countSurfacesInUse {
++ if(!_surfaces.count || _surfacesInUse)return;
++ NSMutableArray *counted=[NSMutableArray arrayWithCapacity:_surfaces.count];
++ NSMutableSet *identities=[NSMutableSet setWithCapacity:_surfaces.count];
++ for(NBTexture *texture in _surfaces) {
++  IOSurfaceRef surface=texture.surface;if(!surface)continue;
++  NSNumber *identity=@(IOSurfaceGetID(surface));
++  if([identities containsObject:identity])continue;
++  [identities addObject:identity];
++  IOSurfaceIncrementUseCount(surface);[counted addObject:(__bridge id)surface];
++  gSurfaceUseLive++;
++ }
++ self.surfacesInUse=counted;
++}
++- (void)endSurfacesInUse {
++ NSArray *counted;@synchronized(self){counted=_surfacesInUse;self.surfacesInUse=@[];}
++ for(id object in counted){IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)object);gSurfaceUseLive--;gSurfaceUseEnded++;}
++}
+ - (void)fireEarly {
+  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
+  NSArray *handlers;
+@@ -1532,6 +1647,7 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
+ - (void)dealloc {nmb_binary_archive_release(_handle);}
+ - (NSUInteger)options {return 0;}
+ - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
++ d=caVariantDescriptor(d,error);if(!d)return NO;
+  auto *p=new NmbRenderPipelineDescriptor();
+  const bool ok=renderDescriptor(d,p,error) && nmb_binary_archive_add_render(_handle,p);delete p;
+  if(!ok)return failWith<BOOL>(error,@"archive render pipeline",NO);
+@@ -1647,14 +1763,52 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ }
++// Scion's read-only fallback for shared CoreAnimation buffers. Fail closed if
++// any page can be made writable by this process or the range crosses a hole.
++#ifndef SCION_DISABLE_READONLY_HOST_COPY
++static bool hostRangeNeverWritable(const void *pointer, size_t length) {
++ const vm_address_t begin=(uintptr_t)pointer;
++ const vm_address_t end=begin+length;
++ if(!begin || !length || end<begin)return false;
++ for(vm_address_t address=begin;address<end;) {
++  vm_address_t region=address;
++  vm_size_t size=0;
++  mach_port_t object=MACH_PORT_NULL;
++  vm_region_basic_info_data_64_t info={};
++  mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64;
++  const kern_return_t status=vm_region_64(mach_task_self(),&region,&size,VM_REGION_BASIC_INFO_64,
++                                         (vm_region_info_t)&info,&count,&object);
++  if(object!=MACH_PORT_NULL)mach_port_deallocate(mach_task_self(),object);
++  if(status!=KERN_SUCCESS || region>address || region+size<=address ||
++     !(info.protection&VM_PROT_READ) || (info.max_protection&VM_PROT_WRITE))return false;
++  address=region+size;
++ }
++ return true;
++}
++#endif
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
+- void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
++ NmbBuffer *handle=pinnedNoCopyBuffer(pointer,length,options,deallocator,nullptr);
++#ifndef SCION_DISABLE_READONLY_HOST_COPY
++ if(!handle && hostRangeNeverWritable(pointer,length)) {
++  id<MTLBuffer> copied=[self newBufferWithBytes:pointer length:length options:options];
++  if(copied) {
++   if(deallocator) {
++    NBPinnedHost *owner=[NBPinnedHost new];
++    owner.original=pointer;owner.length=length;owner.deallocator=deallocator;owner.armed=YES;
++    ((NBBuffer *)copied).copiedHostOwner=owner;
++    gNoCopyMade++;
++   }
++   static std::atomic<unsigned> copies{0};
++   const unsigned count=++copies;
++   if(count<=8 || (count&(count-1))==0)NBLOG(@"native-metal: copied read-only host buffer (%u)",count);
++   return copied;
++  }
++ }
++#endif
+  if(!handle) {
+-  if(context)(void)(__bridge_transfer id)context;
+   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
+  }
+- gNoCopyAll++;if(context)gNoCopyMade++;
++ gNoCopyAll++;if(deallocator)gNoCopyMade++;
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;
+  return (id<MTLBuffer>)buffer;
+ }
+@@ -1740,6 +1894,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
+  if(reflection)*reflection=nil;
++ d=caVariantDescriptor(d,error);if(!d)return nil;
+  auto *p=new NmbRenderPipelineDescriptor();
+  if(!renderDescriptor(d,p,error)){delete p;return nil;}
+  std::vector<NmbBinaryArchive *> archives;
+@@ -1751,25 +1906,36 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
+  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
+ }
+-// The asynchronous forms make the pipeline on the caller's thread and call the handler before returning, as the library's
+-// newFunctionWithName:constantValues:completionHandler: does (RenderBox's pipeline loader, Core Image's bilateral solver).
++// Scion: descriptors are caller-owned and mutable; capture their submission-time
++// values before returning. Blocks retain the device, functions and callback until
++// the compiler worker has delivered the result, including failures.
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
+- handler(state,error);
++ MTLRenderPipelineDescriptor *snapshot=[d copy];
++ compileAsync(^{
++  NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot error:&error];
++  if(handler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{handler(state,error);});
++ });
+ }
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:nil error:&error];
+- handler(state,nil,error);
++ MTLRenderPipelineDescriptor *snapshot=[d copy];
++ compileAsync(^{
++  NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot options:options reflection:nil error:&error];
++  if(handler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{handler(state,nil,error);});
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
+- handler(state,error);
++ compileAsync(^{
++  NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
++  if(handler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{handler(state,error);});
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:nil error:&error];
+- handler(state,nil,error);
++ compileAsync(^{
++  NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:nil error:&error];
++  if(handler)dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{handler(state,nil,error);});
++ });
+ }
+ // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
+ // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).
+@@ -1869,6 +2035,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  // said, not required.
+  if(!base){NBLOG(@"native-metal: this system has no _MTLDevice");return nil;}
+  NSLog(@"native-metal: _MTLDevice is %zu bytes here",class_getInstanceSize(base));
++ NSLog(@"native-metal: frontend build scion-ca-variants-v1");
+ #endif
+  if(!base)base=[NSObject class];
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
+@@ -2016,6 +2183,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+  row("J surface cache n=%llu bytes=%llu dup=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
+   (unsigned long long)gSurfaceFlushBytes.load(),(unsigned long long)gSurfaceFlushDuplicates.load(),
+   (unsigned long long)gTimeSurfaceFlush.total.load(),(unsigned long long)gTimeSurfaceFlush.slowest.load());
++ row("J surface in-use live=%llu ended=%llu",(unsigned long long)gSurfaceUseLive.load(),(unsigned long long)gSurfaceUseEnded.load());
+  row("N no-copy %llu dealloc %llu/%llu surface %llu/%llu",(unsigned long long)gNoCopyAll.load(),(unsigned long long)gNoCopyReleased.load(),
+   (unsigned long long)gNoCopyMade.load(),
+   (unsigned long long)gSurfaceImportsReleased.load(),(unsigned long long)gSurfaceImportsMade.load());
+diff --git a/userland/src/net_test.m b/userland/src/net_test.m
+index 8853ded..e881553 100644
+--- a/userland/src/net_test.m
++++ b/userland/src/net_test.m
+@@ -48,6 +48,7 @@
+ #include <SystemConfiguration/SCNetworkReachability.h>
+ #include <arpa/inet.h>
+ #include <errno.h>
++#include <signal.h>
+ #include <ifaddrs.h>
+ #include <mach/mach.h>
+ #include <sys/sysctl.h>
+@@ -306,13 +307,14 @@ tcp(const char *host, const char *port)
+ 
+ /* ---- fetch, reach ---------------------------------------------------------------------------------- */
+ 
+-static void
++static bool
+ fetch(const char *address)
+ {
+ 	NSURL *url = [NSURL URLWithString:@(address)];
+ 	NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+ 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+ 	double start = seconds();
++	__block bool success = false;
+ 
+ 	configuration.timeoutIntervalForRequest = 60;
+ 	[[[NSURLSession sessionWithConfiguration:configuration] dataTaskWithURL:url
+@@ -321,6 +323,8 @@ fetch(const char *address)
+ 			printf("net_test: fetch %s: FAILED after %.2f s: %s (%s %ld)\n", address, seconds() - start,
+ 			    error.localizedDescription.UTF8String, error.domain.UTF8String, (long)error.code);
+ 		} else {
++			success = [response isKindOfClass:NSHTTPURLResponse.class] &&
++			    ((NSHTTPURLResponse *)response).statusCode == 200;
+ 			NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+ 			NSRange title = [text rangeOfString:@"<title>"], close = [text rangeOfString:@"</title>"];
+ 
+@@ -348,7 +352,58 @@ fetch(const char *address)
+ 	}] resume];
+ 	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC)) != 0) {
+ 		printf("net_test: fetch %s: no answer and no error in 90 s\n", address);
++		return false;
++	}
++	return success;
++}
++
++int proc_listpids(unsigned type, unsigned typeinfo, void *buffer, int buffersize);
++int proc_pidpath(int pid, void *buffer, unsigned buffersize);
++
++static void
++restart_store(void)
++{
++	static const char *const paths[] = {
++		"/Applications/AppStore.app/AppStore",
++		"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
++		"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
++		"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
++	};
++	pid_t pids[2048];
++	char path[4096];
++	pid_t signaled[sizeof(paths) / sizeof(paths[0])] = {0};
++	int bytes = proc_listpids(1, 0, pids, sizeof(pids));
++	unsigned matches = 0;
++	for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
++		if (pids[i] <= 1 || proc_pidpath(pids[i], path, sizeof(path)) <= 0)
++			continue;
++		for (unsigned j = 0; j < sizeof(paths) / sizeof(paths[0]); j++) {
++			if (strcmp(path, paths[j]) != 0)
++				continue;
++			matches++;
++			int error = kill(pids[i], SIGTERM) == 0 ? 0 : errno;
++			if (error == 0)
++				signaled[j] = pids[i];
++			printf("net_test: Store SIGTERM %s pid %d: %s\n",
++			    path, pids[i], error ? strerror(error) : "sent");
++		}
++	}
++	for (unsigned j = 0; j < sizeof(paths) / sizeof(paths[0]); j++) {
++		if (!signaled[j])
++			continue;
++		double deadline = seconds() + 2;
++		bool still_running;
++		do {
++			still_running = proc_pidpath(signaled[j], path, sizeof(path)) > 0 &&
++			    strcmp(path, paths[j]) == 0;
++			if (!still_running)
++				break;
++			usleep(100000);
++		} while (seconds() < deadline);
++		printf("net_test: Store original pid %d %s: %s\n", signaled[j],
++		    still_running ? "still present" : "gone", paths[j]);
+ 	}
++	printf("net_test: Store restart matched %u processes (proc_listpids returned %d)\n", matches, bytes);
+ }
+ 
+ static void
+@@ -576,6 +631,24 @@ main(int argc, char **argv)
+ 				i += 2;
+ 			} else if (strcmp(step, "fetch") == 0 && i + 1 < argc) {
+ 				fetch(argv[++i]);
++			} else if (strcmp(step, "store-restart-after-https") == 0) {
++				if (!fetch("https://bag.itunes.apple.com/bag.xml") ||
++				    !fetch("https://init.itunes.apple.com/bag.xml?ix=6&os=16"))
++					return 1;
++				restart_store();
++			} else if (strcmp(step, "store-profile-check") == 0) {
++				bool accounts = fetch("https://bag.itunes.apple.com/bag.xml?"
++				    "deviceClass=iPhone&format=json&os=iOS&osVersion=16.5&"
++				    "product=com.apple.amsaccountsd&productVersion=1.0&"
++				    "profile=Accounts&profileVersion=1&storefront=143450-2,29");
++				bool carrier = fetch("https://bag.itunes.apple.com/bag.xml?"
++				    "deviceClass=iPhone&format=json&os=iOS&osVersion=16.5&"
++				    "product=com.apple.amsaccountsd&productVersion=1.0&"
++				    "profile=AMSCarrierOfferRegistrationTask&profileVersion=1&storefront=143450-2,29");
++				printf("net_test: Store profile check Accounts=%s Carrier=%s\n",
++				    accounts ? "200" : "failed", carrier ? "200" : "failed");
++				if (!accounts || !carrier)
++					return 1;
+ 			} else if (strcmp(step, "reach") == 0 && i + 1 < argc) {
+ 				reach(argv[++i]);
+ 			} else if (strcmp(step, "wait") == 0 && i + 1 < argc) {
+diff --git a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 3cd2d31..1727784 100644
+--- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -41,6 +41,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ 
+ #include "MiniIOSurface.h"
++#include "hakios.usb_snapshot.h"
+ 
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+ 
+@@ -2112,6 +2113,37 @@ hakios_fb_scanned(uintptr_t * base, uint32_t * width, uint32_t * height, uint32_
+ 	return gScanOwner != NULL ? gScanOwner->scanned(base, width, height, rowbytes, index) : 0;
+ }
+ 
++extern "C" int hakios_fb_snapshot_rgb(uint8_t * rgb, size_t capacity, uint32_t step,
++    uint32_t width, uint32_t height, unsigned * index, uint64_t * costUs);
++
++int
++hakios_fb_snapshot_rgb(uint8_t * rgb, size_t capacity, uint32_t step,
++    uint32_t width, uint32_t height, unsigned * index, uint64_t * costUs)
++{
++	IOMobileFramebuffer * fb = gScanOwner;
++	if (fb == NULL || fb->fLock == NULL || index == NULL || costUs == NULL) return -1;
++	uintptr_t base = 0;
++	uint32_t w = 0, h = 0, rowbytes = 0;
++	uint64_t began, elapsed;
++	int result = -1;
++	IOLockLock(fb->fLock);
++	began = mach_absolute_time();
++	/* All presenter writes/copies to its scanout buffers hold fLock, including
++	 * completion of its GPU copy. A directly scanned client IOSurface can be
++	 * written by another task's GPU, so refuse it rather than claim a snapshot.
++	 * Dimensions must still match the allocation sized before taking the lock.
++	 */
++	if (fb->fGraphics && fb->fZcFront == NULL && fb->fZcPending == NULL &&
++	    fb->scanned(&base, &w, &h, &rowbytes, index) != 0 && w == width && h == height) {
++		__asm__ volatile("dmb sy" ::: "memory");
++		result = hakios_snapshot_copy(rgb, capacity, (const volatile uint8_t *) base, w, h, rowbytes, step);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
++	*costUs = elapsed / NSEC_PER_USEC;
++	IOLockUnlock(fb->fLock);
++	return result;
++}
++
+ void
+ IOMobileFramebuffer::fpsFired(thread_call_param_t self, thread_call_param_t unused __unused)
+ {
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index b5f03de..6900657 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -11,6 +11,8 @@
+  */
+ #include "efi.h"
+ #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
++#include "ram_claims.h"
++#include "../xnu/files/bsd/sys/hakios.exynos9810_mem.h"
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Fixed conventions shared with the boot shim, the packer and the kernel   */
+@@ -3986,6 +3988,118 @@ print_memory_map(void)
+ 	}
+ }
+ 
++static struct ram_claim_owned extra_ram_owned;
++static int extra_ram_requested;
++static int qemu_ram_test_platform(void)
++{
++	/* efi_main makes a mutable platform copy when virt uses GICv2. */
++	return str_eq(PLAT->name,"qemu-virt") || str_eq(PLAT->name,"qemu-virt-gicv2");
++}
++
++/* A complete decimal boot argument, not a prefix match or a wrapped value. */
++static int
++loader_boot_u32(const char *line, const char *name, uint32_t *answer)
++{
++	size_t length = str_len(name);
++	for (const char *p = line; p != NULL && *p; p++) {
++		if ((p != line && p[-1] != ' ') || str_len(p) <= length || memcmp(p, name, length) || p[length] != '=') continue;
++		const char *v = p + length + 1;
++		if (*v < '0' || *v > '9') return 0;
++		uint64_t value = 0;
++		while (*v >= '0' && *v <= '9') {
++			value = value * 10 + (uint32_t)(*v++ - '0');
++			if (value > UINT32_MAX) return 0;
++		}
++		if (*v != 0 && *v != ' ') return 0;
++		*answer = (uint32_t)value;
++		return 1;
++	}
++	return 0;
++}
++
++static int
++claim_extra_ram(void *unused, uint64_t base, uint64_t bytes)
++{
++	(void)unused;
++	uint64_t claimed = base;
++	efi_status status = BS->allocate_pages(AllocateAddress, EfiLoaderData, bytes >> 12, &claimed);
++	if (EFI_ERROR(status) || claimed != base) {
++		if (!EFI_ERROR(status)) (void)BS->free_pages(claimed, bytes >> 12);
++		print("ram_banks: claim %x size %x refused, EFI %x\n", base, bytes, status);
++		return 0;
++	}
++	print("ram_banks: claimed %x size %x\n", base, bytes);
++	return 1;
++}
++
++static void
++choose_extra_ram(const struct payload_info *pi)
++{
++	uint32_t enabled = 0;
++	extra_ram_requested = loader_boot_u32(pi->cmdline, "ram_banks", &enabled) && enabled == 1;
++	if (!extra_ram_requested || extra_ram_owned.count != 0) return;
++	/* The primary claim already succeeded in choose_window(). Even an opt-in
++	 * fallback publishes that exact bank, never a made-up 6 GiB extent. */
++	extra_ram_owned = (struct ram_claim_owned){.range={{win_base, win_size}}, .count=1, .total=win_size};
++	if (PLAT != &platform_star2lte && !qemu_ram_test_platform()) {
++		print("ram_banks: extra claims not qualified for this platform; primary only\n");
++		return;
++	}
++	static uint8_t map_buf[65536];
++	uint64_t map_size=sizeof(map_buf), key=0, stride=0;
++	uint32_t version=0;
++	efi_status status=BS->get_memory_map(&map_size,map_buf,&key,&stride,&version);
++	if (EFI_ERROR(status) || map_size>sizeof(map_buf) || stride<sizeof(efi_memory_descriptor) || (stride&7) || map_size%stride) {
++		print("ram_banks: no valid firmware memory map; primary only\n");
++		return;
++	}
++	/* Firmware setup is serialized. Keep bounded planning storage beside the
++	 * static memory map, rather than adding a Windows-ABI >4 KiB stack probe
++	 * (__chkstk is not a UEFI service) to this freestanding application. */
++	static struct ram_claim_span reserved[2+PLATFORM_KEEP_OUT_MAX+4];
++	uint32_t count=0;
++	reserved[count++]=(struct ram_claim_span){PAYLOAD_BASE,PAYLOAD_MAX_SIZE};
++	reserved[count++]=(struct ram_claim_span){payload_base,PAYLOAD_MAX_SIZE};
++	for (unsigned i=0;i<PLATFORM_KEEP_OUT_MAX;i++)
++		reserved[count++]=(struct ram_claim_span){PLAT->keep_out[i].base,PLAT->keep_out[i].size};
++	if (PLAT == &platform_star2lte) {
++		/* Every native 32-bit DMA carve stays outside VM ownership, including
++		 * currently idle camera/UFS/Wi-Fi pools and the zero-copy display pool. */
++		reserved[count++]=(struct ram_claim_span){EXYNOS9810_MEM_CAMERA_PA,EXYNOS9810_MEM_SIZE(CAMERA)};
++		reserved[count++]=(struct ram_claim_span){EXYNOS9810_MEM_UFS_PA,EXYNOS9810_MEM_SIZE(UFS)};
++		reserved[count++]=(struct ram_claim_span){EXYNOS9810_MEM_WIFI_DMA_PA,EXYNOS9810_MEM_SIZE(WIFI_DMA)};
++		reserved[count++]=(struct ram_claim_span){EXYNOS9810_MEM_DPU_POOL_PA,EXYNOS9810_MEM_SIZE(DPU_POOL)};
++	}
++	static struct ram_claim_plan plan;
++	int result=ram_claim_init(&plan,(struct ram_claim_span){win_base,win_size});
++	for (uint64_t off=0;result==RAM_CLAIM_OK && off<map_size;off+=stride) {
++		efi_memory_descriptor *d=(efi_memory_descriptor *)(map_buf+off);
++		if (d->type != EfiConventionalMemory || d->pages == 0) continue;
++		if (d->pages > (UINT64_MAX >> 12) || (d->pages << 12)>UINT64_MAX-d->phys_start) {result=RAM_CLAIM_INVALID;break;}
++		uint64_t lo=d->phys_start,hi=lo+(d->pages << 12);
++		if (PLAT == &platform_star2lte) {
++			/* Only the extra low DRAM bank documented by this phone's FDT.
++			 * Its holes/reservations are excluded above by the board table. */
++			if (lo<UINT64_C(0x80000000))lo=UINT64_C(0x80000000);
++			if (hi>UINT64_C(0x100000000))hi=UINT64_C(0x100000000);
++		}
++		if (hi>lo)result=ram_claim_add_free(&plan,(struct ram_claim_span){lo,hi-lo},reserved,count);
++	}
++	if (result==RAM_CLAIM_OK)result=ram_claim_finish(&plan,UINT64_C(32)<<20,MAX_MEM_SIZE);
++	if (result!=RAM_CLAIM_OK) {
++		print("ram_banks: plan refused (%d); primary only\n",(uint64_t)result);
++		return;
++	}
++	print("ram_banks: leave UEFI heap %x size %x; %d candidate extra ranges\n",plan.firmware.base,plan.firmware.bytes,(uint64_t)plan.count);
++	result=ram_claim_execute(&plan,claim_extra_ram,NULL,&extra_ram_owned);
++	if (result!=RAM_CLAIM_OK) {
++		/* No claim is made when the planner's input contract is rejected. */
++		extra_ram_owned=(struct ram_claim_owned){.range={{win_base,win_size}},.count=1,.total=win_size};
++	}
++	print("ram_banks: %d owned banks, %d MiB total, %d claims refused\n",(uint64_t)extra_ram_owned.count,
++	    extra_ram_owned.total>>20,(uint64_t)extra_ram_owned.failed);
++}
++
+ static int
+ choose_window(const struct payload_info *pi)
+ {
+@@ -4003,6 +4117,7 @@ choose_window(const struct payload_info *pi)
+ 	}
+ 
+ 	if (win_size != 0) {
++		choose_extra_ram(pi);
+ 		return 1;
+ 	}
+ 	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+@@ -4047,6 +4162,14 @@ choose_window(const struct payload_info *pi)
+ 	if (best_size > MAX_MEM_SIZE) {
+ 		best_size = MAX_MEM_SIZE;
+ 	}
++	/* QEMU-only validation aid: create additional ranges without lying about
++	 * total RAM. The S9+ primary window is never capped by this test argument. */
++	uint32_t primary_mb=0;
++	if (qemu_ram_test_platform() && loader_boot_u32(pi->cmdline,"ram_primary_mb",&primary_mb) && primary_mb>=512 && primary_mb<=2048) {
++		uint64_t cap=(uint64_t)primary_mb<<20;
++		cap&=~(BASE_ALIGN-1);
++		if (best_size>cap)best_size=cap;
++	}
+ 	for (int k = 0; k < PLATFORM_KEEP_OUT_MAX; k++) {
+ 		uint64_t ko = PLAT->keep_out[k].base, ke = ko + PLAT->keep_out[k].size;
+ 
+@@ -4065,6 +4188,7 @@ choose_window(const struct payload_info *pi)
+ 	}
+ 	win_base = best_base;
+ 	win_size = best_size;
++	choose_extra_ram(pi);
+ 	return 1;
+ }
+ 
+@@ -4533,6 +4657,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_prop(&w, "random-seed", seed, sizeof(seed));
+ 	dt_prop_u64(&w, "dram-base", phys_base);
+ 	dt_prop_u64(&w, "dram-size", win_size);
++	if (extra_ram_requested && extra_ram_owned.count != 0) {
++		dt_prop(&w,"hakios-ram-banks",extra_ram_owned.range,
++		    extra_ram_owned.count*(uint32_t)sizeof(extra_ram_owned.range[0]));
++	}
+ 	dt_prop_u32(&w, "debug-enabled", 1);
+ 	/* what MobileGestalt answers "main screen scale" from: 3 device pixels per point */
+ 	dt_prop_u32(&w, "display-scale", 3);
+diff --git a/drivers/core/hakios.usb_snapshot.h b/drivers/core/hakios.usb_snapshot.h
+new file mode 100644
+index 0000000..32e273a
+--- /dev/null
++++ b/drivers/core/hakios.usb_snapshot.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: MIT
++ * Bounds-checked BGRA scanout sampling. Caller freezes the source while copying;
++ * the USB transport subsequently reads only the independent RGB destination.
++ */
++#ifndef HAKIOS_USB_SNAPSHOT_H
++#define HAKIOS_USB_SNAPSHOT_H
++#include <stddef.h>
++#include <stdint.h>
++
++static inline size_t
++hakios_snapshot_bytes(uint32_t width, uint32_t height, uint32_t step)
++{
++    if (!step || step > 16 || width < step || height < step || width > 8192 || height > 8192) return 0;
++    return (size_t)(width / step) * (height / step) * 3;
++}
++
++static inline int
++hakios_snapshot_copy(uint8_t *rgb, size_t capacity, const volatile uint8_t *bgra,
++    uint32_t width, uint32_t height, uint32_t rowbytes, uint32_t step)
++{
++    size_t needed = hakios_snapshot_bytes(width, height, step);
++    if (!rgb || !bgra || !needed || ((uintptr_t)bgra & 3) || (rowbytes & 3) ||
++        rowbytes < (uint64_t)width * 4 || rowbytes > 131072) return -1;
++    if (needed > capacity) return -2;
++    uint32_t w = width / step, h = height / step;
++    for (uint32_t y = 0; y < h; y++) {
++        const volatile uint32_t *row = (const volatile uint32_t *)(bgra + (size_t)(y * step + step / 2) * rowbytes);
++        for (uint32_t x = 0; x < w; x++) {
++            /* One aligned read from write-combined memory, BGRA on arm64 LE. */
++            uint32_t pixel = row[x * step + step / 2];
++            *rgb++ = (uint8_t)(pixel >> 16); *rgb++ = (uint8_t)(pixel >> 8); *rgb++ = (uint8_t)pixel;
++        }
++    }
++    return 0;
++}
++#endif
+diff --git a/drivers/gpu/hakios.mali_host_sync.h b/drivers/gpu/hakios.mali_host_sync.h
+new file mode 100644
+index 0000000..0aab5b2
+--- /dev/null
++++ b/drivers/gpu/hakios.mali_host_sync.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: MIT
++ * Explicit PoC cache maintenance for an IOSurface BO owned by this client.
++ * Callers order GPU/CPU access before requesting clean-and-invalidate.
++ */
++#ifndef HAKIOS_MALI_HOST_SYNC_H
++#define HAKIOS_MALI_HOST_SYNC_H
++#include <stdint.h>
++
++#define HAKIOS_MALI_HOST_SYNC_SELECTOR 0x7bu
++#define HAKIOS_MALI_HOST_SYNC_VERSION 0x3153434du /* MCS1 */
++struct hakios_mali_host_sync {
++    uint32_t version,handle;
++    uint64_t offset,length;
++};
++
++static inline int
++hakios_mali_host_sync_query(const struct hakios_mali_host_sync *request)
++{
++    return request->version==HAKIOS_MALI_HOST_SYNC_VERSION && !request->handle &&
++        !request->offset && !request->length;
++}
++
++static inline int
++hakios_mali_host_sync_range(const struct hakios_mali_host_sync *request,uint64_t capacity)
++{
++    return request->version==HAKIOS_MALI_HOST_SYNC_VERSION && request->handle &&
++        request->offset<=capacity && request->length<=capacity-request->offset;
++}
++#endif
+diff --git a/drivers/storage/hakios.system_tail.h b/drivers/storage/hakios.system_tail.h
+new file mode 100644
+index 0000000..df69ca4
+--- /dev/null
++++ b/drivers/storage/hakios.system_tail.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: MIT
++ * S9+ data window after the immutable, locally qualified 20F66 APFS image.
++ * Both loader and kernel apply this policy; no USERDATA/GPT access is enabled.
++ */
++#ifndef HAKIOS_SYSTEM_TAIL_H
++#define HAKIOS_SYSTEM_TAIL_H
++#include <stdint.h>
++#include <stddef.h>
++
++#define HAKIOS_SYSTEM_BLOCK_BYTES UINT64_C(4096)
++#define HAKIOS_SYSTEM_BLOCKS UINT64_C(1126400)
++#define HAKIOS_SYSTEM_START_LBA UINT64_C(68736)
++#define HAKIOS_SYSTEM_APFS_BLOCKS UINT64_C(611415)
++#define HAKIOS_SYSTEM_DATA_FIRST UINT64_C(655360)
++#define HAKIOS_SYSTEM_DATA_BYTES ((HAKIOS_SYSTEM_BLOCKS - HAKIOS_SYSTEM_DATA_FIRST) * HAKIOS_SYSTEM_BLOCK_BYTES)
++
++static inline int
++hakios_system_tail_partition(const char *name, uint32_t block_size, uint64_t blocks,
++    uint64_t start_lba, uint16_t unit, uint8_t flags)
++{
++    static const char expected[] = "SYSTEM";
++    if (!name) return 0;
++    for (unsigned i = 0; i < sizeof(expected); ++i)
++        if (name[i] != expected[i]) return 0;
++    return block_size == HAKIOS_SYSTEM_BLOCK_BYTES && blocks == HAKIOS_SYSTEM_BLOCKS &&
++        start_lba == HAKIOS_SYSTEM_START_LBA && unit == 0 && flags == 0;
++}
++
++static inline uint64_t
++hakios_system_tail_le(const uint8_t *bytes, unsigned count)
++{
++    uint64_t value = 0;
++    for (unsigned i = 0; i < count; ++i) value |= (uint64_t)bytes[i] << (i * 8);
++    return value;
++}
++
++static inline int
++hakios_system_tail_apfs(const uint8_t *header, size_t bytes)
++{
++    return header && bytes >= 48 && hakios_system_tail_le(header + 32, 4) == UINT64_C(0x4253584e) &&
++        hakios_system_tail_le(header + 36, 4) == HAKIOS_SYSTEM_BLOCK_BYTES &&
++        hakios_system_tail_le(header + 40, 8) == HAKIOS_SYSTEM_APFS_BLOCKS &&
++        HAKIOS_SYSTEM_APFS_BLOCKS < HAKIOS_SYSTEM_DATA_FIRST;
++}
++
++static inline int
++hakios_system_tail_request(uint64_t lba, uint64_t count)
++{
++    return count != 0 && lba >= HAKIOS_SYSTEM_DATA_FIRST && lba < HAKIOS_SYSTEM_BLOCKS &&
++        count <= HAKIOS_SYSTEM_BLOCKS - lba;
++}
++#endif
+diff --git a/tools/metal/bridge/NativeSurfaceImport.rs b/tools/metal/bridge/NativeSurfaceImport.rs
+new file mode 100644
+index 0000000..65ac87d
+--- /dev/null
++++ b/tools/metal/bridge/NativeSurfaceImport.rs
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: MIT
++// Native cached IOSurface pages as Private Vulkan memory. The frontend uses
++// explicit cache maintenance; no HOST_COHERENT property is invented.
++use super::{e, get, guard, NmbBuffer, NmbDevice, NmbRelease};
++use ash::vk;
++use metal2vulkan_runtime::{Buffer, Device, ResourceOptions, VkBufferMemory};
++use std::ffi::{c_int, c_void, CStr};
++use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
++use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, OnceLock};
++type Create = unsafe extern "C" fn(u32,u64,*mut u64)->c_int;
++type Release = unsafe extern "C" fn(u64)->c_int;
++type Supported = unsafe extern "C" fn()->c_int;
++type Sync = unsafe extern "C" fn(u64,u64,u64)->c_int;
++#[derive(Clone,Copy)]
++struct Ops {create:Create,release:Release,supported:Supported,sync:Sync}
++static OPS:OnceLock<Option<Ops>>=OnceLock::new();
++static MADE:AtomicU64=AtomicU64::new(0);
++static FREED:AtomicU64=AtomicU64::new(0);
++fn entry(name:&CStr)->*mut c_void {crate::icd::selected_symbol(name)}
++fn ops()->Option<Ops> {
++ *OPS.get_or_init(|| {
++  let (a,b,c,d)=(entry(c"hakios_native_surface_fd_create"),entry(c"hakios_native_surface_fd_release"),
++    entry(c"hakios_native_surface_cache_supported"),entry(c"hakios_native_surface_cache_sync"));
++  if a.is_null()||b.is_null()||c.is_null()||d.is_null(){return None;}
++  // SAFETY: the selected native ICD exports this native ABI.
++  Some(unsafe {Ops{create:std::mem::transmute::<*mut c_void,Create>(a),release:std::mem::transmute::<*mut c_void,Release>(b),
++    supported:std::mem::transmute::<*mut c_void,Supported>(c),sync:std::mem::transmute::<*mut c_void,Sync>(d)}})
++ })
++}
++pub(super) fn available()->bool {ops().is_some()}
++struct Allocation {
++ device:Device,buffer:vk::Buffer,memory:vk::DeviceMemory,token:u64,ops:Ops,
++ owner_release:Option<NmbRelease>,owner_context:usize,length:u64,armed:AtomicBool,
++}
++impl Drop for Allocation {
++ fn drop(&mut self) {
++  // SAFETY: the runtime's last GPU page hold retains this external owner.
++  let raw=unsafe{self.device.raw()};
++  // SAFETY: no buffer, texture or pending command can reach the allocation now.
++  unsafe {
++   if self.buffer!=vk::Buffer::null(){raw.device.destroy_buffer(self.buffer,None);}
++   if self.memory!=vk::DeviceMemory::null(){raw.device.free_memory(self.memory,None);}
++   if self.token!=0{(self.ops.release)(self.token);}
++   if self.armed.load(Ordering::Acquire){
++    FREED.fetch_add(1,Ordering::Relaxed);
++    if let Some(release)=self.owner_release{release(self.owner_context as *mut c_void,std::ptr::null_mut(),self.length);}
++   }
++  }
++ }
++}
++fn make(device:&Device,surface:u32,length:u64,release:Option<NmbRelease>,context:usize)->Result<(Buffer,u64),String> {
++ if surface==0||length==0||length>256*1024*1024||length&4095!=0{return Err("invalid native surface ID or allocation length".into());}
++ let ops=ops().ok_or("selected ICD has no native surface transport")?;
++ // SAFETY: query takes no pointers or ownership.
++ if unsafe{(ops.supported)()}!=1{return Err("native kernel bulk cache API unavailable".into());}
++ let mut owner=Allocation{device:device.clone(),buffer:vk::Buffer::null(),memory:vk::DeviceMemory::null(),token:0,
++  ops,owner_release:release,owner_context:context,length,armed:AtomicBool::new(false)};
++ // SAFETY: token is writable; frontend retains the input surface's pages.
++ let descriptor=unsafe{(ops.create)(surface,length,&mut owner.token)};
++ if descriptor<0{return Err(format!("native descriptor: {}",std::io::Error::last_os_error()));}
++ // SAFETY: successful create returned a new owned descriptor.
++ let fd=unsafe{OwnedFd::from_raw_fd(descriptor)};
++ // SAFETY: handles are borrowed and kept live by device.
++ let raw=unsafe{device.raw()};
++ let usage=vk::BufferUsageFlags::from(device.vk_buffer_usage());
++ let mut external=vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
++ let mut info=vk::BufferCreateInfo::default().size(length).usage(usage).push_next(&mut external);
++ if raw.queue_families.len()>1{info=info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(raw.queue_families);}
++ // SAFETY: valid external-memory creation on this device.
++ owner.buffer=unsafe{raw.device.create_buffer(&info,None)}.map_err(e("native surface buffer"))?;
++ // SAFETY: live buffer and physical device of this instance.
++ let (required,properties)=unsafe{(raw.device.get_buffer_memory_requirements(owner.buffer),
++  raw.instance.get_physical_device_memory_properties(raw.physical_device))};
++ if required.size>length{return Err("surface is smaller than Vulkan allocation requirements".into());}
++ let type_index=(0..properties.memory_type_count).find(|&i|required.memory_type_bits&(1<<i)!=0&&
++  properties.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
++  .ok_or("no compatible device-local memory type")?;
++ let mut imported=vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD).fd(descriptor);
++ let mut addresses=vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
++ let mut allocate=vk::MemoryAllocateInfo::default().allocation_size(length).memory_type_index(type_index).push_next(&mut imported);
++ if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS){allocate=allocate.push_next(&mut addresses);}
++ // SAFETY: fd identifies the retained original pages; Vulkan consumes fd on success.
++ owner.memory=unsafe{raw.device.allocate_memory(&allocate,None)}.map_err(e("native surface memory import"))?;
++ let _consumed=fd.into_raw_fd();
++ // SAFETY: imported allocation meets size, alignment and type requirements.
++ unsafe{raw.device.bind_buffer_memory(owner.buffer,owner.memory,0)}.map_err(e("native surface bind"))?;
++ let owner=Arc::new(owner);
++ // SAFETY: owner retains objects, transport token and frontend pages through every GPU page hold.
++ // Private storage is intentional: cached pages are not host coherent.
++ let buffer=unsafe{device.new_buffer_with_vk_buffer_kept(owner.buffer,&info,
++  VkBufferMemory::new(owner.memory,0,type_index,None),length,ResourceOptions::private(),owner.clone())}
++  .map_err(e("native surface runtime buffer"))?;
++ owner.armed.store(true,Ordering::Release);
++ let made=MADE.fetch_add(1,Ordering::Relaxed)+1;
++ if made<=8{eprintln!("SCION_NATIVE_SURFACE imported bytes={length} private=1 explicit_cache=1 n={made}");}
++ Ok((buffer,owner.token))
++}
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_native_surface_supported()->bool {
++ // SAFETY: no-pointer query into the selected retained ICD.
++ ops().is_some_and(|ops|unsafe{(ops.supported)()==1})
++}
++/// Failure never consumes the frontend's release context.
++/// # Safety
++/// device is live; token is writable; release may run on any thread after the last page hold.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_buffer_new_native_surface(device:*mut NmbDevice,surface:u32,length:u64,
++ release:Option<NmbRelease>,context:*mut c_void,token:*mut u64)->*mut NmbBuffer {
++ if token.is_null(){return std::ptr::null_mut();}
++ // SAFETY: caller supplies writable output.
++ unsafe{*token=0;}
++ guard(std::ptr::null_mut(),||{
++  let (buffer,identity)=make(&get(device)?.0,surface,length,release,context as usize)?;
++  // SAFETY: successful make owns the context and caller supplies output.
++  unsafe{*token=identity;}
++  Ok(Box::into_raw(Box::new(NmbBuffer(buffer))))
++ })
++}
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_native_surface_sync(token:u64,offset:u64,length:u64)->c_int {
++ // SAFETY: scalar native API; kernel and registry validate token/range.
++ match ops(){Some(ops)=>unsafe{(ops.sync)(token,offset,length)},None=>libc::ENOSYS}
++}
++/// # Safety
++/// output holds two writable u64 counters.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_native_surface_counts(output:*mut u64) {
++ if !output.is_null(){
++  // SAFETY: caller supplies two writable counters.
++  unsafe{*output=MADE.load(Ordering::Relaxed);*output.add(1)=FREED.load(Ordering::Relaxed);}
++ }
++}
+diff --git a/userland/src/inject_safari_history.m b/userland/src/inject_safari_history.m
+new file mode 100644
+index 0000000..3aed613
+--- /dev/null
++++ b/userland/src/inject_safari_history.m
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: MIT
++ * 20F66 Safari History container resolution for this port's non-containerized
++ * launchd service. Use the app-record lookup already present in SafariShared's
++ * non-container branch, rather than the failing UTF-8 container-buffer branch.
++ * History remains enabled and gets MobileSafari's actual data-container URL.
++ */
++#import <Foundation/Foundation.h>
++#include <dispatch/dispatch.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++extern const void *_dyld_get_shared_cache_range(size_t *length);
++static NSURL *container_url;
++static dispatch_once_t resolved;
++
++static NSURL *
++history_container(id self, SEL selector)
++{
++    (void)self;
++    (void)selector;
++    dispatch_once(&resolved, ^{
++        Class cls = objc_getClass("LSApplicationRecord");
++        SEL init = sel_registerName("initWithBundleIdentifier:allowPlaceholder:error:");
++        id allocated = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
++        NSError *error = nil;
++        id record = ((id (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(
++            allocated, init, @"com.apple.mobilesafari", NO, &error);
++        NSURL *url = record ? ((id (*)(id, SEL))objc_msgSend)(
++            record, sel_registerName("dataContainerURL")) : nil;
++        BOOL valid = [url isKindOfClass:[NSURL class]] && [url isFileURL] && [[url path] length] != 0;
++        if (valid) container_url = [url copy];
++        fprintf(stderr, "SCION_SAFARI_CONTAINER app_record=%d file_url=%d error=%ld\n",
++                record != nil, valid, (long)[error code]);
++        [record release];
++    });
++    return container_url;
++}
++
++__attribute__((constructor)) static void
++install_history_container(void)
++{
++    const char *enabled = getenv("HSH");
++    if (!enabled || strcmp(enabled, "1") || strcmp(getprogname(), "com.apple.Safari.History")) return;
++    Class cls = objc_getClass("NSFileManager");
++    Method method = cls ? class_getInstanceMethod(cls, sel_registerName("safari_mobileSafariContainerDirectoryURL")) : NULL;
++    Class record = objc_getClass("LSApplicationRecord");
++    SEL init = sel_registerName("initWithBundleIdentifier:allowPlaceholder:error:");
++    SEL data = sel_registerName("dataContainerURL");
++    const char *encoding = method ? method_getTypeEncoding(method) : NULL;
++    size_t length = 0;
++    const void *cache = _dyld_get_shared_cache_range(&length);
++    uintptr_t slide = (uintptr_t)cache - 0x180000000UL;
++    IMP implementation = method ? method_getImplementation(method) : NULL;
++    if (!cache || !record || !class_getInstanceMethod(record, init) || !class_getInstanceMethod(record, data) ||
++        !implementation || (uintptr_t)implementation != 0x1acc790fcUL + slide ||
++        !encoding || strcmp(encoding, "@16@0:8")) {
++        fprintf(stderr, "SCION_SAFARI_CONTAINER hook=skipped build_or_signature_mismatch\n");
++        return;
++    }
++    method_setImplementation(method, (IMP)history_container);
++    fprintf(stderr, "SCION_SAFARI_CONTAINER hook=enabled native_app_record_lookup\n");
++}
+diff --git a/userland/src/inject_search.m b/userland/src/inject_search.m
+new file mode 100644
+index 0000000..5e7abc3
+--- /dev/null
++++ b/userland/src/inject_search.m
+@@ -0,0 +1,55 @@
++/* Optional searchd compatibility for the 20F66 shared cache. The stock model
++ * loader feeds pathForResource's nil result into fileURLWithPath and raises
++ * before its NSError path can run. Preserve that error contract when an
++ * optional ranking model is absent; present models use the original method.
++ * HSG=1 is required and this library has no effect in other processes/builds.
++ */
++#import <Foundation/Foundation.h>
++#include <objc/runtime.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++
++extern const void *_dyld_get_shared_cache_range(size_t *length);
++static id (*original_model_init)(id, SEL, NSString *, NSError **);
++static unsigned missing_models;
++
++static id
++model_init(id self, SEL selector, NSString *modelName, NSError **error)
++{
++    NSBundle *bundle = [NSBundle bundleForClass:[self class]];
++    NSString *path = [bundle pathForResource:modelName ofType:@"mlmodelc"];
++    if (path != nil) return original_model_init(self, selector, modelName, error);
++    if (error != NULL) {
++        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError
++            userInfo:@{NSLocalizedDescriptionKey: @"Optional search ranking model is unavailable"}];
++    }
++    if (__atomic_add_fetch(&missing_models, 1, __ATOMIC_RELAXED) <= 6)
++        fprintf(stderr, "hakios-search: absent optional model; returning the model loader's NSError path\n");
++    [self release]; /* An initializer returning nil consumes the allocation. */
++    return nil;
++}
++
++__attribute__((constructor)) static void
++install_search_guard(void)
++{
++    const char *enabled = getenv("HSG");
++    if (enabled == NULL || strcmp(enabled, "1") != 0 || strcmp(getprogname(), "searchd") != 0) return;
++    Class cls = objc_getClass("SSCoreMLInterface");
++    Method method = cls ? class_getInstanceMethod(cls, sel_registerName("initSpecificModel:error:")) : NULL;
++    IMP implementation = method ? method_getImplementation(method) : NULL;
++    size_t length = 0;
++    const void *cache = _dyld_get_shared_cache_range(&length);
++    uintptr_t slide = (uintptr_t)cache - 0x180000000UL;
++    const char *encoding = method ? method_getTypeEncoding(method) : NULL;
++    if (cache == NULL || implementation == NULL || (uintptr_t)implementation != 0x1b205a654UL + slide ||
++        encoding == NULL || strcmp(encoding, "@32@0:8@16^@24") != 0) {
++        fprintf(stderr, "hakios-search: model guard skipped; class/address/signature do not match 20F66 (%s)\n",
++            encoding ? encoding : "no method");
++        return;
++    }
++    original_model_init = (id (*)(id, SEL, NSString *, NSError **))implementation;
++    method_setImplementation(method, (IMP)model_init);
++    fprintf(stderr, "hakios-search: 20F66 optional model guard enabled; present resources use the original loader\n");
++}
+diff --git a/userland/src/metalvk/NativeCAVariants.hpp b/userland/src/metalvk/NativeCAVariants.hpp
+new file mode 100644
+index 0000000..102a3bc
+--- /dev/null
++++ b/userland/src/metalvk/NativeCAVariants.hpp
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2025-2026 the HakiOS authors
++// Archive layout and variant selection adapt HakiOS hm_ca_load/hm_ca_nearest:
++// https://github.com/oosexgang/hakios-xnu-kernel/commit/3b9db780ff960204c0e25dc05ca8d6285773b3c3
++// This reader validates offsets/strings before publishing an immutable index.
++// Nearest candidates must additionally preserve the ordered input-role sequence.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <regex>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace scion_ca {
++struct Bytes {const uint8_t *data;size_t size;};
++struct Slice {size_t offset,size;};
++struct Pair {std::string vertex,fragment;};
++struct Archive {
++ std::map<std::string,Slice> variants;
++ std::map<std::string,Pair> pipelines;
++ std::map<std::string,std::string> fragmentVertices;
++};
++inline bool range(Bytes b,size_t at,size_t n){return at<=b.size && n<=b.size-at;}
++inline bool u32(Bytes b,size_t at,uint32_t &v){if(!range(b,at,4))return false;std::memcpy(&v,b.data+at,4);return true;}
++inline bool u64(Bytes b,size_t at,uint64_t &v){if(!range(b,at,8))return false;std::memcpy(&v,b.data+at,8);return true;}
++inline bool text(Bytes b,size_t at,std::string &out) {
++ if(at>=b.size)return false;
++ size_t n=0;while(n<200 && at+n<b.size && b.data[at+n]) {
++  if(b.data[at+n]<32 || b.data[at+n]>126)return false;
++  ++n;
++ }
++ if(n==200 || !range(b,at,n+1) || b.data[at+n])return false;
++ out.assign(reinterpret_cast<const char*>(b.data+at),n);return true;
++}
++inline bool starts(const std::string &s,const char *prefix){return s.compare(0,std::strlen(prefix),prefix)==0;}
++inline bool load(Bytes desc,Bytes functions,Archive &answer,std::string &error) {
++ auto fail=[&](const char *why){error=why;answer=Archive{};return false;};
++ if(!desc.data || !functions.data || desc.size>16*1024*1024 || functions.size>256*1024*1024)return fail("archive size");
++ uint32_t count=0;if(!u32(desc,0,count) || count<9 || count>16 || !range(desc,4,size_t(count)*4))return fail("section table");
++ std::vector<uint32_t> off(count);
++ for(uint32_t i=0;i<count;i++) {
++  if(!u32(desc,4+4*i,off[i]) || off[i]<4+4*count || off[i]>desc.size || (i && off[i]<off[i-1]))return fail("section bounds");
++ }
++ auto section=[&](unsigned i){size_t end=i+1<count?off[i+1]:desc.size;return Bytes{desc.data+off[i],end-off[i]};};
++ Bytes labelsSection=section(1),pipelineSection=section(7);
++ uint32_t n=0;if(!u32(labelsSection,0,n) || n==0 || n>8192 || !range(labelsSection,4,size_t(n)*4))return fail("label table");
++ std::vector<std::string> labels;labels.reserve(n);
++ for(uint32_t i=0;i<n;i++) {
++  uint32_t at=0;std::string name;
++  if(!u32(labelsSection,4+4*i,at) || at<4+size_t(n)*4 || !range(labelsSection,at,17) ||
++     !text(labelsSection,size_t(at)+16,name) || name.empty())return fail("label record");
++  labels.push_back(std::move(name));
++ }
++ Archive result;size_t cursor=0;
++ for(const auto &label:labels) {
++  if(cursor>functions.size)return fail("function cursor");
++  const uint8_t magic[]={'M','T','L','B'};
++  const uint8_t *found=std::search(functions.data+cursor,functions.data+functions.size,magic,magic+4);
++  if(found==functions.data+functions.size)return fail("missing metallib");
++  size_t at=size_t(found-functions.data);uint64_t length=0;
++  if(!u64(functions,at+16,length) || length<0x58 || length>functions.size-at)return fail("metallib bounds");
++  Slice slice{at,size_t(length)};
++  auto old=result.variants.find(label);
++  if(old!=result.variants.end()) {
++   if(old->second.size!=slice.size || std::memcmp(functions.data+old->second.offset,found,slice.size))return fail("ambiguous label");
++  } else result.variants.emplace(label,slice);
++  cursor=at+slice.size;
++ }
++ if(!u32(pipelineSection,0,n) || n>65536 || !range(pipelineSection,4,size_t(n)*4))return fail("pipeline table");
++ for(uint32_t i=0;i<n;i++) {
++  uint32_t at=0,next=uint32_t(pipelineSection.size);
++  if(!u32(pipelineSection,4+4*i,at) || (i+1<n && !u32(pipelineSection,8+4*i,next)) ||
++     at<4+size_t(n)*4 || next<at || next>pipelineSection.size)return fail("pipeline record");
++  Bytes record{pipelineSection.data+at,size_t(next-at)};std::string draw;Pair pair;
++  for(size_t q=0;q+24<record.size;q++) {
++   if(std::memcmp(record.data+q,"com.apple.coreanimation.",24))continue;
++   std::string name;if(!text(record,q,name))return fail("pipeline string");
++   if(starts(name,"com.apple.coreanimation.draw."))draw=name;
++   else if(starts(name,"com.apple.coreanimation.vert."))pair.vertex=name;
++   else if(starts(name,"com.apple.coreanimation.frag."))pair.fragment=name;
++   q+=name.size();
++  }
++  if(draw.empty() || pair.vertex.empty())continue;
++  if(!result.variants.count(pair.vertex) || (!pair.fragment.empty() && !result.variants.count(pair.fragment)))return fail("pipeline function absent");
++  auto old=result.pipelines.find(draw);
++  if(old!=result.pipelines.end() && (old->second.vertex!=pair.vertex || old->second.fragment!=pair.fragment))return fail("ambiguous pipeline");
++  result.pipelines[draw]=pair;
++  if(!pair.fragment.empty()) {
++   auto oldVertex=result.fragmentVertices.find(pair.fragment);
++   if(oldVertex!=result.fragmentVertices.end() && oldVertex->second!=pair.vertex)return fail("ambiguous fragment vertex");
++   result.fragmentVertices[pair.fragment]=pair.vertex;
++  }
++ }
++ if(result.pipelines.empty())return fail("no pipelines");
++ answer=std::move(result);error.clear();return true;
++}
++inline std::vector<std::string> inputs(const std::string &s) {
++ std::vector<std::string> out;size_t at=0;
++ while(at<=s.size()){size_t next=s.find('_',at);out.push_back(s.substr(at,next-at));if(next==std::string::npos)break;at=next+1;}
++ return out;
++}
++inline std::string nearest(const Archive &archive,const std::string &wanted) {
++ const std::string prefix="com.apple.coreanimation.frag.";
++ if(!starts(wanted,prefix.c_str()))return {};
++ static const std::regex form("^(T[a-z0-9]{3})?(B[a-z]{3})?(D[a-z]{2})?(A[0-9])(S[0-9])?(L[a-z]{2})?X([a-z]*)((?:_[A-Za-z0-9]+)*)$");
++ std::string want=wanted.substr(prefix.size());std::smatch w;
++ if(!std::regex_match(want,w,form))return {};
++ std::string best;int bestCost=0x7fffffff;
++ for(const auto &candidate:archive.fragmentVertices) {
++  if(!archive.variants.count(candidate.first) || !starts(candidate.first,prefix.c_str()))continue;
++  std::string have=candidate.first.substr(prefix.size());std::smatch h;
++  if(!std::regex_match(have,h,form))continue;
++  bool same=true;for(unsigned i=1;i<=6;i++)same= same && w[i].str()==h[i].str();if(!same)continue;
++  // An equal input count does not preserve input roles or their order. Keep the
++  // caller's own module when the archive only offers a different input sequence.
++  auto wi=inputs(w[8].str()),hi=inputs(h[8].str());if(wi!=hi)continue;
++  int cost=0;
++  std::string wf=w[7].str(),hf=h[7].str();
++  for(char c:wf)if(hf.find(c)==std::string::npos)cost+=3;
++  for(char c:hf)if(wf.find(c)==std::string::npos)cost+=10;
++  if(cost<bestCost || (cost==bestCost && candidate.first<best)){best=candidate.first;bestCost=cost;}
++ }
++ return best;
++}
++struct Selection {Pair pair;std::string mode,requested;};
++inline Selection select(const Archive &archive,const std::string &pipeline,bool allowNearest) {
++ auto exact=archive.pipelines.find(pipeline);
++ if(exact!=archive.pipelines.end())return {exact->second,"exact-pipeline",{}};
++ const char *prefix="com.apple.coreanimation.draw.";
++ if(!starts(pipeline,prefix))return {};
++ auto split=pipeline.find('_',std::strlen(prefix));if(split==std::string::npos || split+1==pipeline.size())return {};
++ std::string wanted="com.apple.coreanimation.frag."+pipeline.substr(split+1),fragment=wanted;
++ if(!archive.variants.count(fragment))fragment=allowNearest?nearest(archive,wanted):std::string();
++ auto vertex=archive.fragmentVertices.find(fragment);
++ if(fragment.empty() || vertex==archive.fragmentVertices.end())return {};
++ return {{vertex->second,fragment},fragment==wanted?"exact-fragment":"nearest",wanted};
++}
++} // namespace scion_ca
+diff --git a/userland/src/metalvk/NativeCAVariants.mm b/userland/src/metalvk/NativeCAVariants.mm
+new file mode 100644
+index 0000000..91ac729
+--- /dev/null
++++ b/userland/src/metalvk/NativeCAVariants.mm
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2025-2026 the HakiOS authors
++// Included after NBLibrary by NativeBridgeMetalFrontend.mm. Adapts the public
++// HakiOS 3b9db780 CoreAnimation variant fix; see NativeCAVariants.hpp for credit.
++// Shader bytes come only from the user's installed iOS pipeline archive.
++#include "NativeCAVariants.hpp"
++
++static scion_ca::Archive gCAArchive;
++static NSData *gCAFunctions;
++static bool gCAArchiveReady;
++static std::string gCAArchiveError;
++static std::atomic<uint64_t> gCAExact,gCANearest,gCAOwn,gCAFailures;
++static void loadCAArchive(void) {
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  NSString *path=@"/System/Library/Frameworks/QuartzCore.framework/default.pipelinelib/";
++  NSString *descPath=[path stringByAppendingString:@"pipelines.desc"],*functionsPath=[path stringByAppendingString:@"functions"];
++  NSFileManager *manager=[NSFileManager defaultManager];
++  uint64_t descSize=[[manager attributesOfItemAtPath:descPath error:NULL] fileSize];
++  uint64_t functionsSize=[[manager attributesOfItemAtPath:functionsPath error:NULL] fileSize];
++  if(!descSize || !functionsSize || descSize>16*1024*1024 || functionsSize>256*1024*1024) {
++   gCAArchiveError="missing or oversized pipeline archive";
++  } else {
++   NSData *desc=[NSData dataWithContentsOfFile:descPath options:NSDataReadingMappedIfSafe error:NULL];
++   gCAFunctions=[NSData dataWithContentsOfFile:functionsPath options:NSDataReadingMappedIfSafe error:NULL];
++   if(!desc || !gCAFunctions)gCAArchiveError="cannot read pipeline archive";
++   else gCAArchiveReady=scion_ca::load({(const uint8_t *)desc.bytes,desc.length},
++       {(const uint8_t *)gCAFunctions.bytes,gCAFunctions.length},gCAArchive,gCAArchiveError);
++  }
++  NSLog(@"SCION_CA_ARCHIVE ready=%d variants=%lu pipelines=%lu error=%s",gCAArchiveReady,
++    (unsigned long)gCAArchive.variants.size(),(unsigned long)gCAArchive.pipelines.size(),gCAArchiveError.c_str());
++ });
++}
++extern "C" int native_bridge_ca_archive_info(uint64_t out[3]) {
++ loadCAArchive();if(out){out[0]=gCAArchive.variants.size();out[1]=gCAArchive.pipelines.size();out[2]=gCAFailures.load();}
++ return gCAArchiveReady?1:0;
++}
++static id<MTLFunction> functionForCAVariant(id<MTLFunction> original,const std::string &selected,NSError **error) {
++ if(!original || selected.empty() || ![original.name hasPrefix:@"fixed_"])return original;
++ auto entry=gCAArchive.variants.find(selected);
++ if(entry==gCAArchive.variants.end()){if(error)*error=nbError(@"CoreAnimation variant is absent");return nil;}
++ static NSMutableDictionary *libraries;
++ static std::mutex lock;
++ NBLibrary *library;
++ {
++  std::lock_guard<std::mutex> hold(lock);
++  if(!libraries)libraries=[NSMutableDictionary dictionary];
++  NSString *key=[NSString stringWithUTF8String:selected.c_str()];library=libraries[key];
++  if(!library) {
++   const auto slice=entry->second;
++   NmbLibrary *handle=nmb_library_new(gDevice,(const uint8_t *)gCAFunctions.bytes+slice.offset,slice.size,false);
++   if(handle){library=[NBLibrary new];library.handle=handle;libraries[key]=library;}
++  }
++ }
++ if(!library){gCAFailures++;if(error)*error=nbError([@"CoreAnimation variant library: " stringByAppendingString:lastError()]);return nil;}
++ NSArray<NSString *> *names=[library functionNames];
++ NSString *name=[names containsObject:original.name]?original.name:(names.count==1?names.firstObject:nil);
++ if(!name){gCAFailures++;if(error)*error=nbError(@"CoreAnimation variant has no unambiguous function");return nil;}
++ MTLFunctionConstantValues *values=[(NBFunction *)original constantValues];
++ id<MTLFunction> chosen=values?[library newFunctionWithName:name constantValues:values error:error]:[library newFunctionWithName:name];
++ if(!chosen || chosen.functionType!=original.functionType) {
++  gCAFailures++;if(error)*error=nbError([@"CoreAnimation variant function: " stringByAppendingString:lastError()]);return nil;
++ }
++ chosen.label=[NSString stringWithUTF8String:selected.c_str()];
++ return chosen;
++}
++static MTLRenderPipelineDescriptor *caVariantDescriptor(MTLRenderPipelineDescriptor *original,NSError **error) {
++ id<MTLFunction> vertex=original.vertexFunction,fragment=original.fragmentFunction;
++ if(![vertex.name hasPrefix:@"fixed_"] && ![fragment.name hasPrefix:@"fixed_"])return original;
++ if(![(id)vertex isKindOfClass:[NBFunction class]] || (fragment && ![(id)fragment isKindOfClass:[NBFunction class]]))return original;
++ loadCAArchive();if(!gCAArchiveReady){gCAOwn++;return original;}
++ auto selection=scion_ca::select(gCAArchive,original.label.UTF8String?:"",true);
++ auto labelled=[&](id<MTLFunction> function,std::string &label){
++  const char *text=function.label.UTF8String;
++  if(text && gCAArchive.variants.count(text))label=text;
++ };
++ labelled(vertex,selection.pair.vertex);labelled(fragment,selection.pair.fragment);
++ if(selection.pair.vertex.empty() && selection.pair.fragment.empty()){gCAOwn++;return original;}
++ id<MTLFunction> v=functionForCAVariant(vertex,selection.pair.vertex,error);
++ if(!v)return nil;
++ id<MTLFunction> f=functionForCAVariant(fragment,selection.pair.fragment,error);
++ if(fragment && !f)return nil;
++ const uint64_t n=selection.mode=="nearest"?++gCANearest:++gCAExact;
++ if(n<=64)NSLog(@"SCION_CA_VARIANT mode=%s pipeline=%@ vertex=%s fragment=%s",selection.mode.empty()?"function-label":selection.mode.c_str(),
++   original.label,selection.pair.vertex.c_str(),selection.pair.fragment.c_str());
++ MTLRenderPipelineDescriptor *copy=[original copy];copy.vertexFunction=v;copy.fragmentFunction=f;return copy;
++}
+diff --git a/userland/src/metalvk/NativeHostAlias.h b/userland/src/metalvk/NativeHostAlias.h
+new file mode 100644
+index 0000000..3cf1a2a
+--- /dev/null
++++ b/userland/src/metalvk/NativeHostAlias.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++// Keep a shared alias of the original pages for an asynchronous Metal no-copy buffer.
++#ifndef NATIVE_HOST_ALIAS_H
++#define NATIVE_HOST_ALIAS_H
++#include <mach/mach.h>
++#include <stdint.h>
++#include <stddef.h>
++
++typedef struct {
++    vm_address_t mapping;
++    vm_size_t mappingBytes;
++    void *bytes;
++} NBHostAlias;
++
++static inline kern_return_t NBHostAliasCreate(void *pointer,size_t length,NBHostAlias *result)
++{
++    *result=(NBHostAlias){0,0,NULL};
++    uintptr_t page=(uintptr_t)vm_page_size,address=(uintptr_t)pointer;
++    if(!address || !length || !page || (page&(page-1)))return KERN_INVALID_ARGUMENT;
++    uintptr_t leading=address&(page-1);
++    if(length>UINTPTR_MAX-address || length>UINTPTR_MAX-leading ||
++        length+leading>UINTPTR_MAX-(page-1))return KERN_INVALID_ARGUMENT;
++    vm_size_t size=(length+leading+page-1)&~(page-1);
++    vm_address_t alias=0;
++    vm_prot_t current=VM_PROT_NONE,maximum=VM_PROT_NONE;
++    kern_return_t status=vm_remap(mach_task_self(),&alias,size,0,VM_FLAGS_ANYWHERE,
++        mach_task_self(),address-leading,FALSE,&current,&maximum,VM_INHERIT_NONE);
++    if(status!=KERN_SUCCESS)return status;
++    if(!(current&VM_PROT_READ)) {
++        (void)vm_deallocate(mach_task_self(),alias,size);
++        return KERN_PROTECTION_FAILURE;
++    }
++    result->mapping=alias;result->mappingBytes=size;result->bytes=(void *)(alias+leading);
++    return KERN_SUCCESS;
++}
++
++static inline void NBHostAliasDestroy(NBHostAlias *alias)
++{
++    if(alias->mapping)(void)vm_deallocate(mach_task_self(),alias->mapping,alias->mappingBytes);
++    *alias=(NBHostAlias){0,0,NULL};
++}
++#endif
+diff --git a/xnu/patches/1513-sparse-ram-pmap-object.patch b/xnu/patches/1513-sparse-ram-pmap-object.patch
+new file mode 100644
+index 0000000..412f3b4
+--- /dev/null
++++ b/xnu/patches/1513-sparse-ram-pmap-object.patch
+@@ -0,0 +1,42 @@
++--- a/osfmk/arm/pmap/pmap_data.c
+++++ b/osfmk/arm/pmap/pmap_data.c
++@@ -1215,6 +1215,21 @@
++  *
++  * @param mem The head of the queue of VM pages to add to the pmap's VM object.
++  */
+++/* pmap_object offsets are compact managed-page indices when physical RAM
+++ * is discontiguous. Low extra banks cannot be subtracted from gPhysBase:
+++ * that underflowed during mlock's page-table allocation in QEMU. Keep the
+++ * original offset exactly on the legacy single-bank path.
+++ */
+++static inline vm_object_offset_t
+++pmap_page_object_offset(pmap_paddr_t pa)
+++{
+++#if defined(__arm64__)
+++	if (hakios_managed_ram.count > 1)
+++		return (vm_object_offset_t)(hakios_ram_pmap_index(pa) << PAGE_SHIFT);
+++#endif
+++	return (vm_object_offset_t)(pa - gPhysBase);
+++}
+++
++ void
++ pmap_enqueue_pages(vm_page_t mem)
++ {
++@@ -1222,7 +1237,7 @@
++ 	vm_object_lock(pmap_object);
++ 	while (mem != VM_PAGE_NULL) {
++ 		const vm_object_offset_t offset =
++-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
+++		    pmap_page_object_offset(ptoa(VM_PAGE_GET_PHYS_PAGE(mem)));
++ 
++ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
++ 		m_prev = mem;
++@@ -1545,7 +1560,7 @@
++ 		 * Remove the page from the pmap's VM object and return it back to the
++ 		 * VM's global free list of pages.
++ 		 */
++-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
+++		mem = vm_page_lookup(pmap_object, pmap_page_object_offset(pa));
++ 		assert(mem != VM_PAGE_NULL);
++ 		assert(VM_PAGE_WIRED(mem));
++ 		vm_page_lock_queues();
+diff --git a/xnuloader/ram_claims.h b/xnuloader/ram_claims.h
+new file mode 100644
+index 0000000..aeb25f5
+--- /dev/null
++++ b/xnuloader/ram_claims.h
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: MIT
++ * Plan additional, disjoint firmware RAM claims without widening boot_args'
++ * primary window. Only successful allocator calls enter the published list.
++ */
++#ifndef HAKIOS_RAM_CLAIMS_H
++#define HAKIOS_RAM_CLAIMS_H
++#include <stdint.h>
++#include <stddef.h>
++
++#define RAM_CLAIM_MAX 64u
++#define RAM_CLAIM_PAGE UINT64_C(16384)
++#define RAM_CLAIM_MASK (RAM_CLAIM_PAGE-1)
++struct ram_claim_span {uint64_t base,bytes;};
++struct ram_claim_plan {
++    struct ram_claim_span primary,firmware;
++    struct ram_claim_span extra[RAM_CLAIM_MAX-1];
++    uint32_t count,finished;
++};
++struct ram_claim_owned {
++    struct ram_claim_span range[RAM_CLAIM_MAX];
++    uint32_t count,failed;
++    uint64_t total;
++};
++enum {RAM_CLAIM_OK=0,RAM_CLAIM_INVALID=1,RAM_CLAIM_FULL=2,RAM_CLAIM_NO_HEAP=3};
++static inline int ram_claim_valid(struct ram_claim_span r)
++{
++    return r.bytes && r.bytes<=UINT64_MAX-r.base;
++}
++static inline int ram_claim_init(struct ram_claim_plan *p,struct ram_claim_span primary)
++{
++    if(!p || !ram_claim_valid(primary) || ((primary.base|primary.bytes)&RAM_CLAIM_MASK))return RAM_CLAIM_INVALID;
++    *p=(struct ram_claim_plan){.primary=primary};return RAM_CLAIM_OK;
++}
++/* Split a free interval around every reservation before rounding inward to
++ * 16 KiB. Even a partially overlapping page must never become kernel memory.
++ */
++static inline int ram_claim_add_free(struct ram_claim_plan *p,struct ram_claim_span free,
++    const struct ram_claim_span *reserved,uint32_t count)
++{
++    if(!p || !ram_claim_valid(p->primary) || p->finished || p->count>=RAM_CLAIM_MAX || !ram_claim_valid(free) || count>64 || (count && !reserved))return RAM_CLAIM_INVALID;
++    struct ram_claim_span pieces[RAM_CLAIM_MAX],next[RAM_CLAIM_MAX];uint32_t n=1;
++    pieces[0]=free;
++    for(uint32_t r=0;r<=count;r++) {
++        struct ram_claim_span keep=r<count?reserved[r]:p->primary;
++        if(!keep.bytes)continue;
++        if(!ram_claim_valid(keep))return RAM_CLAIM_INVALID;
++        uint64_t ke=keep.base+keep.bytes;uint32_t made=0;
++        for(uint32_t i=0;i<n;i++) {
++            uint64_t a=pieces[i].base,b=a+pieces[i].bytes;
++            if(b<=keep.base || a>=ke) {
++                if(made==RAM_CLAIM_MAX)return RAM_CLAIM_FULL;
++                next[made++]=pieces[i];continue;
++            }
++            if(a<keep.base) {
++                if(made==RAM_CLAIM_MAX)return RAM_CLAIM_FULL;
++                next[made++]=(struct ram_claim_span){a,keep.base-a};
++            }
++            if(b>ke) {
++                if(made==RAM_CLAIM_MAX)return RAM_CLAIM_FULL;
++                next[made++]=(struct ram_claim_span){ke,b-ke};
++            }
++        }
++        n=made;for(uint32_t i=0;i<n;i++)pieces[i]=next[i];
++    }
++    struct ram_claim_plan work=*p;
++    for(uint32_t i=0;i<n;i++) {
++        uint64_t lo=pieces[i].base,hi=lo+pieces[i].bytes;
++        if(lo>UINT64_MAX-RAM_CLAIM_MASK)continue;
++        lo=(lo+RAM_CLAIM_MASK)&~RAM_CLAIM_MASK;hi&=~RAM_CLAIM_MASK;
++        if(hi<=lo)continue;
++        if(work.count==RAM_CLAIM_MAX-1)return RAM_CLAIM_FULL;
++        for(uint32_t j=0;j<work.count;j++) {
++            uint64_t end=work.extra[j].base+work.extra[j].bytes;
++            if(lo<end && work.extra[j].base<hi)return RAM_CLAIM_INVALID;
++        }
++        uint32_t at=work.count++;
++        while(at && work.extra[at-1].base>lo){work.extra[at]=work.extra[at-1];--at;}
++        work.extra[at]=(struct ram_claim_span){lo,hi-lo};
++    }
++    *p=work;return RAM_CLAIM_OK;
++}
++/* UEFI remains alive for proxy I/O. Leave a contiguous, unclaimed heap below
++ * 4 GiB, then cap only at the total RAM ceiling. No physical holes are filled.
++ */
++static inline int ram_claim_finish(struct ram_claim_plan *p,uint64_t firmware_bytes,uint64_t maximum_total)
++{
++    if(!p || !ram_claim_valid(p->primary) || p->count>=RAM_CLAIM_MAX || p->finished ||
++       (firmware_bytes&RAM_CLAIM_MASK) || maximum_total<p->primary.bytes)return RAM_CLAIM_INVALID;
++    struct ram_claim_plan work=*p;
++    if(firmware_bytes) {
++        uint32_t best=RAM_CLAIM_MAX;uint64_t most=0;
++        for(uint32_t i=0;i<work.count;i++) {
++            uint64_t lo=work.extra[i].base,hi=lo+work.extra[i].bytes;
++            if(hi>UINT64_C(0x100000000))hi=UINT64_C(0x100000000);
++            if(hi>lo && hi-lo>=firmware_bytes && hi-lo>most){best=i;most=hi-lo;}
++        }
++        if(best==RAM_CLAIM_MAX)return RAM_CLAIM_NO_HEAP;
++        work.firmware=(struct ram_claim_span){work.extra[best].base,firmware_bytes};
++        work.extra[best].base+=firmware_bytes;work.extra[best].bytes-=firmware_bytes;
++    }
++    uint64_t left=(maximum_total-p->primary.bytes)&~RAM_CLAIM_MASK;uint32_t made=0;
++    for(uint32_t i=0;i<work.count && left;i++) {
++        struct ram_claim_span r=work.extra[i];if(r.bytes>left)r.bytes=left;
++        if(r.bytes){work.extra[made++]=r;left-=r.bytes;}
++    }
++    work.count=made;work.finished=1;*p=work;return RAM_CLAIM_OK;
++}
++/* Callback returns nonzero only after firmware allocated the exact address and
++ * length. A failed range is skipped, never reported as memory owned by XNU.
++ * primary is already owned by the existing choose_window() allocation.
++ */
++typedef int (*ram_claim_allocator)(void *,uint64_t,uint64_t);
++static inline int ram_claim_execute(const struct ram_claim_plan *p,ram_claim_allocator allocate,void *context,struct ram_claim_owned *owned)
++{
++    if(!owned)return RAM_CLAIM_INVALID;
++    *owned=(struct ram_claim_owned){0};
++    if(!p || !ram_claim_valid(p->primary) || !p->finished || !allocate || p->count>=RAM_CLAIM_MAX)return RAM_CLAIM_INVALID;
++    uint64_t total=p->primary.bytes;
++    for(uint32_t i=0;i<p->count;i++) {
++        struct ram_claim_span r=p->extra[i];
++        if(!ram_claim_valid(r) || ((r.base|r.bytes)&RAM_CLAIM_MASK) || r.bytes>UINT64_MAX-total)return RAM_CLAIM_INVALID;
++        total+=r.bytes;
++    }
++    *owned=(struct ram_claim_owned){.range={p->primary},.count=1,.total=p->primary.bytes};
++    for(uint32_t i=0;i<p->count;i++) {
++        const struct ram_claim_span r=p->extra[i];
++        if(!allocate(context,r.base,r.bytes)){owned->failed++;continue;}
++        owned->range[owned->count++]=r;owned->total+=r.bytes;
++    }
++    return RAM_CLAIM_OK;
++}
++#endif

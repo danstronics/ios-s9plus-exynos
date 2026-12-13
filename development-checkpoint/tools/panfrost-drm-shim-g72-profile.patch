@@ -1,0 +1,38 @@
+diff --git a/src/panfrost/drm-shim/panfrost_noop.c b/src/panfrost/drm-shim/panfrost_noop.c
+--- a/src/panfrost/drm-shim/panfrost_noop.c
++++ b/src/panfrost/drm-shim/panfrost_noop.c
+@@ -52,6 +52,16 @@ pan_ioctl_noop(int fd, unsigned long request, void *arg)
+    return 0;
+ }
+ 
++static uint64_t
++pan_get_profile_hex(const char *name, uint64_t fallback)
++{
++   const char *value = os_get_option(name);
++
++   if (!value)
++      return fallback;
++   return strtoull(value, NULL, 16);
++}
++
+ static int
+ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
+ {
+@@ -65,7 +75,6 @@ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
+ 
+    case DRM_PANFROST_PARAM_SHADER_PRESENT:
+-      /* Assume an MP4 GPU */
+-      gp->value = 0xF;
++      gp->value = pan_get_profile_hex("PAN_SHADER_PRESENT", 0xF);
+       return 0;
+    case DRM_PANFROST_PARAM_TILER_FEATURES:
+       gp->value = 0x809;
+@@ -79,6 +88,8 @@ panfrost_ioctl_get_param(int fd, unsigned long request, void *arg)
+       gp->value = ~0;
+       return 0;
+    case DRM_PANFROST_PARAM_GPU_REVISION:
++      gp->value = pan_get_profile_hex("PAN_GPU_REVISION", 0);
++      return 0;
+    case DRM_PANFROST_PARAM_THREAD_TLS_ALLOC:
+    case DRM_PANFROST_PARAM_AFBC_FEATURES:
+    case DRM_PANFROST_PARAM_THREAD_FEATURES:

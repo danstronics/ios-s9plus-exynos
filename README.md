@@ -4,6 +4,8 @@ Samsung **SM-G965F / star2lte / Exynos 9810 / Mali-G72**, using the Scion fork o
 
 The [iOS 16.5 development checkpoint](IOS-16.5-DEVELOPMENT.md) covers the newer S9+ Metal, shader cache, Wi-Fi and App Store tests and links to the source patches.
 
+The [development archive](development-checkpoint/README.md) contains the additional iOS 16.5 runtime changes and the experimental iOS 27 port for `star2lte`.
+
 ## Highlights of this S9+ build
 
 Device-specific features and improvements over this port's earlier S9+ bring-up builds:
